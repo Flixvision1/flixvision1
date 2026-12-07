@@ -1,6 +1,7 @@
 package com.example.viewmodel
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.compose.runtime.Stable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -51,6 +52,16 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private const val MIN_TAB_REFRESH_OVERLAY_MS = 550L
+
+private suspend fun ensureMinOverlayDuration(
+    startedAtMs: Long,
+    minDurationMs: Long = MIN_TAB_REFRESH_OVERLAY_MS
+) {
+    val remaining = minDurationMs - (SystemClock.elapsedRealtime() - startedAtMs)
+    if (remaining > 0L) delay(remaining)
+}
 
 @Stable
 class FlixAppContainer(context: Context) {
@@ -209,6 +220,9 @@ class HomeViewModel(private val repository: MovieRepository) : ViewModel() {
 
     fun loadFeed(isRefresh: Boolean = false, showCenteredRing: Boolean = false) {
         feedJob?.cancel()
+        val hadSuccess = _uiState.value.feedState is UiState.Success
+        val keepBlackOverlay = showCenteredRing || !hadSuccess
+        val startedAtMs = SystemClock.elapsedRealtime()
         _uiState.update {
             if (isRefresh && it.feedState is UiState.Success) {
                 it.copy(
@@ -219,14 +233,26 @@ class HomeViewModel(private val repository: MovieRepository) : ViewModel() {
                 it.copy(
                     feedState = UiState.Loading,
                     isRefreshing = false,
-                    showRefreshRing = showCenteredRing
+                    showRefreshRing = keepBlackOverlay
                 )
             }
         }
         feedJob = viewModelScope.launch {
             try {
-                // Deliver data immediately when ready — zero artificial blocking delay
-                val data = repository.fetchHomeFeed(cachedLanguage)
+                val data = withContext(Dispatchers.IO) {
+                    repository.fetchHomeFeed(cachedLanguage)
+                }
+                if (keepBlackOverlay) {
+                    // Mount updated feed behind the pure black overlay before fading it out
+                    _uiState.update {
+                        it.copy(
+                            feedState = UiState.Success(data),
+                            isRefreshing = false,
+                            showRefreshRing = true
+                        )
+                    }
+                    ensureMinOverlayDuration(startedAtMs)
+                }
                 _uiState.update {
                     it.copy(
                         feedState = UiState.Success(data),
@@ -237,6 +263,9 @@ class HomeViewModel(private val repository: MovieRepository) : ViewModel() {
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
+                if (keepBlackOverlay) {
+                    ensureMinOverlayDuration(startedAtMs)
+                }
                 _uiState.update { state ->
                     if (isRefresh && state.feedState is UiState.Success) {
                         state.copy(isRefreshing = false, showRefreshRing = false)
@@ -300,6 +329,7 @@ class CatalogViewModel(
 
     fun loadInitial() {
         fetchJob?.cancel()
+        val startedAtMs = SystemClock.elapsedRealtime()
         _uiState.update {
             it.copy(
                 items = emptyList(),
@@ -313,20 +343,24 @@ class CatalogViewModel(
         }
         fetchJob = viewModelScope.launch {
             try {
-                val pageResult = fetchPage(1)
+                val pageResult = withContext(Dispatchers.IO) { fetchPage(1) }
+                // Mount updated grid behind the pure black overlay before fading it out
                 _uiState.update {
                     it.copy(
                         items = pageResult.items,
                         isLoadingInitial = false,
-                        isRefreshing = false,
+                        isRefreshing = true,
                         currentPage = pageResult.page,
                         totalPages = pageResult.totalPages,
                         error = null
                     )
                 }
+                ensureMinOverlayDuration(startedAtMs)
+                _uiState.update { it.copy(isRefreshing = false) }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
+                ensureMinOverlayDuration(startedAtMs)
                 _uiState.update {
                     it.copy(
                         isLoadingInitial = false,
@@ -341,6 +375,7 @@ class CatalogViewModel(
     fun refreshWithIndicator() {
         fetchJob?.cancel()
         val hasExisting = _uiState.value.items.isNotEmpty()
+        val startedAtMs = SystemClock.elapsedRealtime()
         _uiState.update {
             it.copy(
                 isLoadingInitial = !hasExisting,
@@ -351,20 +386,24 @@ class CatalogViewModel(
         }
         fetchJob = viewModelScope.launch {
             try {
-                val pageResult = fetchPage(1)
+                val pageResult = withContext(Dispatchers.IO) { fetchPage(1) }
+                // Mount updated grid behind the pure black overlay before fading it out
                 _uiState.update {
                     it.copy(
                         items = pageResult.items,
                         isLoadingInitial = false,
-                        isRefreshing = false,
+                        isRefreshing = true,
                         currentPage = pageResult.page,
                         totalPages = pageResult.totalPages,
                         error = null
                     )
                 }
+                ensureMinOverlayDuration(startedAtMs)
+                _uiState.update { it.copy(isRefreshing = false) }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
+                ensureMinOverlayDuration(startedAtMs)
                 _uiState.update { state ->
                     if (state.items.isNotEmpty()) {
                         state.copy(isLoadingInitial = false, isRefreshing = false)
