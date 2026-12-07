@@ -101,9 +101,7 @@ import com.example.model.MediaType
 import com.example.model.PlayerLaunchArgs
 import com.example.model.StreamResolutionState
 import com.example.model.StreamServer
-import com.example.ui.components.PlayerResolvingOverlay
 import com.example.ui.components.PlayerRuntimeErrorOverlay
-import com.example.ui.components.PlayerUnavailableOverlay
 import com.example.ui.theme.OnWhiteButton
 import com.example.ui.theme.PureWhite
 import com.example.ui.theme.SoftWhite
@@ -220,28 +218,16 @@ fun PlayerScreen(
     var pendingSeekMs by remember { mutableLongStateOf(0L) }
     var initialResumeApplied by remember { mutableStateOf(false) }
 
-    // Force locked Landscape when in ExoPlayer mode (even if device Lock Orientation is ON
-    // or the user tilts the phone vertical), and restore normal orientation when leaving Exo mode.
-    val isExoMode = !useWebEmbed
-    DisposableEffect(context, isExoMode) {
-        val activity = context.findActivity()
-        val originalOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        if (activity != null) {
-            if (isExoMode) {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-            } else {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            }
-        }
-        onDispose {
-            if (activity != null) {
-                activity.requestedOrientation = originalOrientation
-            }
-        }
+    // Immediately force Landscape when entering PlayerScreen (Watch) and keep it locked
+    // throughout playback regardless of device Lock Orientation or tilting vertical;
+    // restore normal orientation cleanly when leaving PlayerScreen.
+    LaunchedEffect(context) {
+        context.findActivity()?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
     }
 
     DisposableEffect(context) {
         val activity = context.findActivity()
+        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         val window = activity?.window
         window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
@@ -250,6 +236,7 @@ fun PlayerScreen(
         controller?.hide(WindowInsetsCompat.Type.systemBars())
 
         onDispose {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             controller?.show(WindowInsetsCompat.Type.systemBars())
         }
@@ -328,6 +315,8 @@ fun PlayerScreen(
                     durationMs = exoPlayer.duration.coerceAtLeast(0L)
                 )
                 exoPlayer.pause()
+            } else if (event == Lifecycle.Event.ON_RESUME) {
+                context.findActivity()?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -508,7 +497,10 @@ fun PlayerScreen(
                 title = args.title,
                 subtitle = subtitleText,
                 onNavigateBack = onNavigateBack,
-                onSwitchToExoPlayer = { useWebEmbed = false },
+                onSwitchToExoPlayer = {
+                    context.findActivity()?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                    useWebEmbed = false
+                },
                 modifier = Modifier.fillMaxSize()
             )
         } else {
@@ -813,54 +805,42 @@ fun PlayerScreen(
                 }
             }
 
-            when (val resolution = state.resolutionState) {
-                is StreamResolutionState.Resolving -> {
-                    PlayerResolvingOverlay(
-                        title = args.title,
-                        subtitle = subtitleText,
-                        backdropUrl = args.backdropUrl ?: args.posterUrl,
-                        activeServer = state.activeServer,
-                        onNavigateBack = onNavigateBack,
-                        onOpenServerSheet = {}
-                    )
-                }
-
-                is StreamResolutionState.Unavailable -> {
-                    PlayerUnavailableOverlay(
-                        title = args.title,
-                        subtitle = subtitleText,
-                        backdropUrl = args.backdropUrl ?: args.posterUrl,
-                        unavailable = resolution,
-                        activeServer = state.activeServer,
-                        availableServers = state.availableServers,
-                        onNavigateBack = onNavigateBack,
-                        onRetry = { viewModel.retryResolution() },
-                        onSelectServer = { server -> viewModel.selectServer(server) },
-                        onOpenServerSheet = {}
-                    )
-                }
-
-                is StreamResolutionState.Ready -> {
-                    if (playbackError != null) {
-                        PlayerRuntimeErrorOverlay(
-                            errorDetail = playbackError,
-                            trailer = resolution.stream.trailer,
-                            archiveEmbedUrl = resolution.stream.archiveEmbedUrl,
-                            activeServer = state.activeServer,
-                            availableServers = state.availableServers,
-                            onNavigateBack = onNavigateBack,
-                            onRetry = {
-                                pendingSeekMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-                                reloadCounter++
-                            },
-                            onSelectServer = { backup ->
-                                pendingSeekMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-                                viewModel.selectServer(backup)
-                            },
-                            onOpenServerSheet = {}
-                        )
-                    }
-                }
+            if (resolvedStream == null && playbackError != null) {
+                PlayerRuntimeErrorOverlay(
+                    errorDetail = playbackError,
+                    trailer = null,
+                    archiveEmbedUrl = null,
+                    activeServer = state.activeServer,
+                    availableServers = state.availableServers,
+                    onNavigateBack = onNavigateBack,
+                    onRetry = {
+                        pendingSeekMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        reloadCounter++
+                    },
+                    onSelectServer = { backup ->
+                        pendingSeekMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        viewModel.selectServer(backup)
+                    },
+                    onOpenServerSheet = {}
+                )
+            } else if (resolvedStream != null && playbackError != null) {
+                PlayerRuntimeErrorOverlay(
+                    errorDetail = playbackError,
+                    trailer = resolvedStream.trailer,
+                    archiveEmbedUrl = resolvedStream.archiveEmbedUrl,
+                    activeServer = state.activeServer,
+                    availableServers = state.availableServers,
+                    onNavigateBack = onNavigateBack,
+                    onRetry = {
+                        pendingSeekMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        reloadCounter++
+                    },
+                    onSelectServer = { backup ->
+                        pendingSeekMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        viewModel.selectServer(backup)
+                    },
+                    onOpenServerSheet = {}
+                )
             }
         }
     }
