@@ -1,5 +1,10 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -58,16 +63,6 @@ private val FloatingSearchHaloColors = listOf(
     Color.Transparent
 )
 
-/**
- * Full-bleed 3-column infinite-scrolling poster grid for Movies & TV Shows tabs matching the
- * clean native reference screenshots:
- * - Zero top black void or dedicated header strip: posters start tightly right below the status bar
- * - Transparent floating Search icon anchored cleanly at top-end with soft radial legibility shadow
- * - Crisp 3-column grid on handheld screens (adaptive on tablets/foldables) with exact decode sizing
- * - Solid pure black (#000000) refresh overlay showing ONLY the spinning ring; scroll resets
- *   silently to (0, 0) behind the black overlay with guaranteed top positioning on reveal
- * - ViewModel-tracked signal consumption so pressing Back from DetailScreen never re-refreshes
- */
 @Composable
 fun CatalogScreen(
     mediaType: MediaType,
@@ -87,27 +82,21 @@ fun CatalogScreen(
 
     val onRetry = remember(viewModel) { { viewModel.loadInitial() } }
 
-    // Lazy initial load if opened directly via state restoration without a tab tap
     LaunchedEffect(Unit) {
         viewModel.ensureLoaded()
     }
 
-    // Trigger refresh if not already active and smoothly scroll grid back to top on tab re-tap
     LaunchedEffect(refreshSignal) {
         if (viewModel.consumeRefreshSignal(refreshSignal)) {
             pendingTopReset = true
             if (!state.isRefreshing && !state.isLoadingInitial) {
                 viewModel.refreshWithIndicator()
             }
-            if (gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 0) {
-                gridState.animateScrollToItem(0, 0)
-            }
         }
     }
 
     val showBlackOverlay = state.isLoadingInitial || state.isRefreshing
 
-    // Ensure revealed grid sits squarely at the very top (0, 0) once refresh completes
     LaunchedEffect(showBlackOverlay) {
         if (!showBlackOverlay && pendingTopReset) {
             pendingTopReset = false
@@ -217,8 +206,6 @@ fun CatalogScreen(
             }
         }
 
-        // Pure transparent floating Search icon anchored cleanly over the top-end corner
-        // (matches the native reference layout with zero black bar or top void)
         IconButton(
             onClick = onSearchClick,
             modifier = Modifier
@@ -248,11 +235,17 @@ fun CatalogScreen(
             )
         }
 
-        // Solid pure black (#000000) loading & refresh overlay showing ONLY the spinning ring
-        SolidBlackLoadingOverlay(
+        AnimatedVisibility(
             visible = showBlackOverlay,
-            ringTestTag = "catalog_loading_ring_${mediaType.apiValue}",
-            bottomClearance = bottomClearance
-        )
+            enter = fadeIn(animationSpec = tween(durationMillis = 120, easing = FastOutSlowInEasing)),
+            exit = fadeOut(animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            SolidBlackLoadingOverlay(
+                visible = true,
+                ringTestTag = "catalog_loading_ring_${mediaType.apiValue}",
+                bottomClearance = bottomClearance
+            )
+        }
     }
 }
