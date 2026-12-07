@@ -30,7 +30,6 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Star
@@ -70,7 +69,6 @@ import coil.request.CachePolicy
 import com.example.localization.LocalAppStrings
 import com.example.localization.localizedGenreName
 import com.example.model.AppLanguage
-import com.example.model.DefaultStreamServers
 import com.example.model.MediaDetail
 import com.example.model.MediaItem
 import com.example.model.MediaType
@@ -82,7 +80,6 @@ import com.example.ui.components.ErrorRetryView
 import com.example.ui.components.MediaCarouselRow
 import com.example.ui.components.SeasonEpisodesBottomSheet
 import com.example.ui.components.SeasonPosterRow
-import com.example.ui.components.ServerSelectorBottomSheet
 import com.example.ui.components.SolidBlackLoadingOverlay
 import com.example.ui.theme.OnWhiteButton
 import com.example.ui.theme.PureWhite
@@ -90,7 +87,6 @@ import com.example.ui.theme.SoftWhite
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextSecondary
 import com.example.viewmodel.DetailViewModel
-import java.util.Locale
 
 private val DetailTextShadow = Shadow(
     color = Color.Black.copy(alpha = 0.72f),
@@ -104,15 +100,6 @@ private val DetailTitleShadow = Shadow(
     blurRadius = 10f
 )
 
-/**
- * Movie & TV Show Detail screen matching the reference screenshots:
- * - Balanced, subtle cinema backdrop behind the floating poster & content (recognizably visible,
- *   never glaring/bright or overly harsh/flat) fading seamlessly into the theme background
- * - Clean centered poster -> Title -> ★ rating / year / runtime -> genres -> Watch / Trailer -> Overview
- * - TV Series: Horizontal "Seasons" row of portrait season poster cards with centered labels below
- *   ("Season 1", "Season 2", "Season 3"...); tapping a season updates cleanly via an overlay
- *   episode sheet with zero layout jump or disruption to Cast / "You may also like"
- */
 @Composable
 fun DetailScreen(
     viewModel: DetailViewModel,
@@ -129,14 +116,12 @@ fun DetailScreen(
     val isKurdish = language == AppLanguage.KURDISH_SORANI
     val canvasColor = MaterialTheme.colorScheme.background
     val accentColor = MaterialTheme.colorScheme.primary
-    var showServerSheet by remember { mutableStateOf(false) }
     var showEpisodesSheet by remember { mutableStateOf(false) }
 
     // System Back button navigation only (no in-app back arrow icon); returns cleanly with zero refresh
     BackHandler {
         when {
             showEpisodesSheet -> showEpisodesSheet = false
-            showServerSheet -> showServerSheet = false
             else -> onNavigateBack()
         }
     }
@@ -165,7 +150,6 @@ fun DetailScreen(
     ) {
         when (val result = state.detailState) {
             is UiState.Loading -> {
-                // Handled by SolidBlackLoadingOverlay rendered cleanly on top
                 Spacer(modifier = Modifier.fillMaxSize())
             }
 
@@ -220,7 +204,6 @@ fun DetailScreen(
                         )
                     }
 
-                    // Balanced dark cinema scrim blending smoothly into the theme canvas
                     Box(
                         modifier = Modifier
                             .requiredSize(lockedWidth, lockedHeight)
@@ -355,7 +338,7 @@ fun DetailScreen(
             }
         }
 
-        // Top-end floating utility controls only (no in-app back arrow; system Back navigates back)
+        // Top-end floating favorite button only
         if (state.detailState is UiState.Success) {
             Row(
                 modifier = Modifier
@@ -364,19 +347,6 @@ fun DetailScreen(
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(
-                    onClick = { showServerSheet = true },
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag("server_selector_pill")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Dns,
-                        contentDescription = strings.streamServer,
-                        tint = PureWhite.copy(alpha = 0.88f),
-                        modifier = Modifier.size(21.dp)
-                    )
-                }
                 IconButton(
                     onClick = {
                         viewModel.toggleFavorite { added ->
@@ -402,18 +372,6 @@ fun DetailScreen(
         SolidBlackLoadingOverlay(
             visible = isLoading,
             ringTestTag = "detail_loading_ring"
-        )
-    }
-
-    if (showServerSheet) {
-        ServerSelectorBottomSheet(
-            servers = DefaultStreamServers.servers,
-            selectedServer = state.selectedServer,
-            onSelectServer = { server ->
-                viewModel.selectServer(server)
-                showServerSheet = false
-            },
-            onDismiss = { showServerSheet = false }
         )
     }
 }
@@ -502,7 +460,6 @@ private fun DetailScrollContent(
                     .padding(top = 26.dp, start = 16.dp, end = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Centered floating poster with subtle rim (avoids heavy 18dp blur shadow inside LazyColumn)
                 val posterShape = RoundedCornerShape(4.dp)
                 Box(
                     modifier = Modifier
@@ -693,7 +650,6 @@ private fun DetailScrollContent(
             }
         }
 
-        // TV Series horizontal Seasons poster row matching reference Screenshot 10 (Ted Lasso)
         if (detail.mediaType == MediaType.TV && detail.seasons.isNotEmpty()) {
             item(key = "seasons_section", contentType = "seasons_carousel") {
                 Column(modifier = Modifier.padding(top = 26.dp)) {
@@ -719,7 +675,6 @@ private fun DetailScrollContent(
             }
         }
 
-        // Cast horizontal carousel (locked 2-line actor names -> zero vertical jump)
         if (detail.cast.isNotEmpty()) {
             item(key = "cast_section", contentType = "cast_carousel") {
                 Column(modifier = Modifier.padding(top = 26.dp)) {
@@ -757,7 +712,6 @@ private fun DetailScrollContent(
             }
         }
 
-        // "You may also like" recommendations carousel
         if (detail.recommendations.isNotEmpty()) {
             item(key = "recommendations_section", contentType = "media_carousel") {
                 Spacer(modifier = Modifier.height(24.dp))
