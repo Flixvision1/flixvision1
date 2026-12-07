@@ -43,6 +43,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -118,6 +119,13 @@ private const val PLAYER_REBUFFER_MS = 2_500
 private const val PLAYER_BACK_BUFFER_MS = 3_000
 private const val PLAYER_TARGET_BUFFER_BYTES = 12 * 1024 * 1024 // Memory-only 12 MB RAM buffer, 0 MB disk cache
 private const val DEFAULT_ENCODED_HOST = "aHR0cHM6Ly92aXhzcmMudG8="
+private const val VIDSRC_EMBED_HOST = "https://vidsrc.mov"
+
+private enum class ActivePlayerMode {
+    VIDSRC,
+    WEB,
+    EXO
+}
 
 private fun resolveDefaultStreamHost(): String = runCatching {
     String(Base64.decode(DEFAULT_ENCODED_HOST, Base64.DEFAULT), Charsets.UTF_8).trim()
@@ -177,6 +185,35 @@ fun buildDynamicStreamUrl(
     return builder.build().toString()
 }
 
+/**
+ * Builds the official VidSrc embed URL:
+ * - Movie: https://vidsrc.mov/embed/movie/{tmdbId}
+ * - TV: https://vidsrc.mov/embed/tv/{tmdbId}/{season}/{episode}
+ */
+fun buildVidSrcEmbedUrl(
+    args: PlayerLaunchArgs,
+    startAtSeconds: Long = 0L
+): String {
+    if (args.tmdbId <= 0) return ""
+    val baseUri = Uri.parse(VIDSRC_EMBED_HOST)
+    val builder = baseUri.buildUpon().appendPath("embed")
+    if (args.mediaType == MediaType.TV) {
+        builder
+            .appendPath("tv")
+            .appendPath(args.tmdbId.toString())
+            .appendPath(args.routeSeason.toString())
+            .appendPath(args.routeEpisode.toString())
+    } else {
+        builder
+            .appendPath("movie")
+            .appendPath(args.tmdbId.toString())
+    }
+    if (startAtSeconds > 0L) {
+        builder.appendQueryParameter("startAt", startAtSeconds.toString())
+    }
+    return builder.build().toString()
+}
+
 @OptIn(UnstableApi::class)
 @Composable
 fun PlayerScreen(
@@ -200,9 +237,20 @@ fun PlayerScreen(
     val hasValidStreamHost = remember(effectiveHost, args) {
         buildDynamicStreamUrl(effectiveHost, args, 0L).isNotBlank()
     }
-    var useWebEmbed by remember(args, hasValidStreamHost, startInWebMode) {
-        mutableStateOf(startInWebMode && hasValidStreamHost)
+    val hasValidVidSrcUrl = remember(args) {
+        buildVidSrcEmbedUrl(args, 0L).isNotBlank()
     }
+
+    var activeMode by remember(args, hasValidVidSrcUrl, hasValidStreamHost, startInWebMode) {
+        mutableStateOf(
+            when {
+                hasValidVidSrcUrl -> ActivePlayerMode.VIDSRC
+                startInWebMode && hasValidStreamHost -> ActivePlayerMode.WEB
+                else -> ActivePlayerMode.EXO
+            }
+        )
+    }
+    val useWebEmbed = activeMode != ActivePlayerMode.EXO
 
     var isPlaying by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(true) }
@@ -218,13 +266,8 @@ fun PlayerScreen(
     var pendingSeekMs by remember { mutableLongStateOf(0L) }
     var initialResumeApplied by remember { mutableStateOf(false) }
 
-    // Immediately force Landscape when entering PlayerScreen (Watch) and keep it locked
-    // throughout playback regardless of device Lock Orientation or tilting vertical;
-    // restore normal orientation cleanly when leaving PlayerScreen.
-    LaunchedEffect(context) {
-        context.findActivity()?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-    }
-
+    // Keep Landscape locked smoothly for the entire PlayerScreen session and restore once on exit,
+    // avoiding re-triggering orientation changes when switching between VidSrc, Web, and Exo.
     DisposableEffect(context) {
         val activity = context.findActivity()
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
@@ -482,24 +525,33 @@ fun PlayerScreen(
             }
             if (fromDbSec > 0L) fromDbSec else args.startAtSeconds.coerceAtLeast(0L)
         }
-        val dynamicEmbedUrl = remember(effectiveHost, args, webStartAtSeconds, reloadCounter) {
-            buildDynamicStreamUrl(
-                host = effectiveHost,
-                args = args,
-                startAtSeconds = webStartAtSeconds
-            )
+
+        val currentEmbedUrl = remember(activeMode, effectiveHost, args, webStartAtSeconds, reloadCounter) {
+            when (activeMode) {
+                ActivePlayerMode.VIDSRC -> buildVidSrcEmbedUrl(args = args, startAtSeconds = webStartAtSeconds)
+                ActivePlayerMode.WEB -> buildDynamicStreamUrl(
+                    host = effectiveHost,
+                    args = args,
+                    startAtSeconds = webStartAtSeconds
+                )
+                ActivePlayerMode.EXO -> ""
+            }
         }
 
-        if (useWebEmbed && dynamicEmbedUrl.isNotBlank()) {
-            DynamicEmbedWebPlayer(
-                url = dynamicEmbedUrl,
+        if (useWebEmbed && currentEmbedUrl.isNotBlank()) {
+            EmbedWebPlayer(
+                url = currentEmbedUrl,
                 isReadyToLoad = state.resumeLoaded,
                 title = args.title,
                 subtitle = subtitleText,
+                activeMode = activeMode,
+                hasVidSrc = hasValidVidSrcUrl,
+                hasWebHost = hasValidStreamHost,
                 onNavigateBack = onNavigateBack,
-                onSwitchToExoPlayer = {
-                    context.findActivity()?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                    useWebEmbed = false
+                onSelectMode = { targetMode ->
+                    if (activeMode != targetMode) {
+                        activeMode = targetMode
+                    }
                 },
                 modifier = Modifier.fillMaxSize()
             )
@@ -617,38 +669,21 @@ fun PlayerScreen(
 
                         Spacer(modifier = Modifier.width(8.dp))
 
-                        if (hasValidStreamHost) {
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .background(Color.White.copy(alpha = 0.14f))
-                                    .border(1.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(18.dp))
-                                    .clickable {
-                                        lastInteractionTick++
-                                        viewModel.persistProgress(
-                                            positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
-                                            durationMs = exoPlayer.duration.coerceAtLeast(0L)
-                                        )
-                                        useWebEmbed = true
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 7.dp)
-                                    .testTag("player_web_mode_button"),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Language,
-                                    contentDescription = "Switch to Web player",
-                                    tint = TealAccent,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = "Web",
-                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = PureWhite
-                                )
+                        PlayerSwitcherRow(
+                            activeMode = ActivePlayerMode.EXO,
+                            hasVidSrc = hasValidVidSrcUrl,
+                            hasWebHost = hasValidStreamHost,
+                            onSelectMode = { targetMode ->
+                                if (targetMode != ActivePlayerMode.EXO) {
+                                    lastInteractionTick++
+                                    viewModel.persistProgress(
+                                        positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                                        durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                                    )
+                                    activeMode = targetMode
+                                }
                             }
-                        }
+                        )
                     }
 
                     if (!isBuffering) {
@@ -805,29 +840,11 @@ fun PlayerScreen(
                 }
             }
 
-            if (resolvedStream == null && playbackError != null) {
+            if (playbackError != null) {
                 PlayerRuntimeErrorOverlay(
                     errorDetail = playbackError,
-                    trailer = null,
-                    archiveEmbedUrl = null,
-                    activeServer = state.activeServer,
-                    availableServers = state.availableServers,
-                    onNavigateBack = onNavigateBack,
-                    onRetry = {
-                        pendingSeekMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-                        reloadCounter++
-                    },
-                    onSelectServer = { backup ->
-                        pendingSeekMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-                        viewModel.selectServer(backup)
-                    },
-                    onOpenServerSheet = {}
-                )
-            } else if (resolvedStream != null && playbackError != null) {
-                PlayerRuntimeErrorOverlay(
-                    errorDetail = playbackError,
-                    trailer = resolvedStream.trailer,
-                    archiveEmbedUrl = resolvedStream.archiveEmbedUrl,
+                    trailer = resolvedStream?.trailer,
+                    archiveEmbedUrl = resolvedStream?.archiveEmbedUrl,
                     activeServer = state.activeServer,
                     availableServers = state.availableServers,
                     onNavigateBack = onNavigateBack,
@@ -846,15 +863,116 @@ fun PlayerScreen(
     }
 }
 
+@Composable
+private fun PlayerSwitcherRow(
+    activeMode: ActivePlayerMode,
+    hasVidSrc: Boolean,
+    hasWebHost: Boolean,
+    onSelectMode: (ActivePlayerMode) -> Unit
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (hasVidSrc) {
+            val selected = activeMode == ActivePlayerMode.VIDSRC
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(if (selected) TealAccent.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.14f))
+                    .border(
+                        1.dp,
+                        if (selected) TealAccent else Color.White.copy(alpha = 0.28f),
+                        RoundedCornerShape(18.dp)
+                    )
+                    .clickable { onSelectMode(ActivePlayerMode.VIDSRC) }
+                    .padding(horizontal = 10.dp, vertical = 7.dp)
+                    .testTag("player_vidsrc_mode_button"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.LiveTv,
+                    contentDescription = "VidSrc player",
+                    tint = TealAccent,
+                    modifier = Modifier.size(15.dp)
+                )
+                Text(
+                    text = "VidSrc",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = PureWhite
+                )
+            }
+        }
+
+        if (hasWebHost) {
+            val selected = activeMode == ActivePlayerMode.WEB
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(if (selected) TealAccent.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.14f))
+                    .border(
+                        1.dp,
+                        if (selected) TealAccent else Color.White.copy(alpha = 0.28f),
+                        RoundedCornerShape(18.dp)
+                    )
+                    .clickable { onSelectMode(ActivePlayerMode.WEB) }
+                    .padding(horizontal = 10.dp, vertical = 7.dp)
+                    .testTag("player_web_mode_button"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Language,
+                    contentDescription = "Web player",
+                    tint = TealAccent,
+                    modifier = Modifier.size(15.dp)
+                )
+                Text(
+                    text = "Web",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = PureWhite
+                )
+            }
+        }
+
+        val exoSelected = activeMode == ActivePlayerMode.EXO
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(18.dp))
+                .background(if (exoSelected) TealAccent.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.14f))
+                .border(
+                    1.dp,
+                    if (exoSelected) TealAccent else Color.White.copy(alpha = 0.28f),
+                    RoundedCornerShape(18.dp)
+                )
+                .clickable { onSelectMode(ActivePlayerMode.EXO) }
+                .padding(horizontal = 11.dp, vertical = 7.dp)
+                .testTag("player_web_exo_button"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = "Exo",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = PureWhite
+            )
+        }
+    }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun DynamicEmbedWebPlayer(
+private fun EmbedWebPlayer(
     url: String,
     isReadyToLoad: Boolean,
     title: String,
     subtitle: String,
+    activeMode: ActivePlayerMode,
+    hasVidSrc: Boolean,
+    hasWebHost: Boolean,
     onNavigateBack: () -> Unit,
-    onSwitchToExoPlayer: () -> Unit,
+    onSelectMode: (ActivePlayerMode) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val strings = LocalAppStrings.current
@@ -1049,23 +1167,12 @@ private fun DynamicEmbedWebPlayer(
                 )
             }
 
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(Color.White.copy(alpha = 0.14f))
-                    .border(1.dp, TealAccent.copy(alpha = 0.75f), RoundedCornerShape(18.dp))
-                    .clickable(onClick = onSwitchToExoPlayer)
-                    .padding(horizontal = 12.dp, vertical = 7.dp)
-                    .testTag("player_web_exo_button"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = "Exo",
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = PureWhite
-                )
-            }
+            PlayerSwitcherRow(
+                activeMode = activeMode,
+                hasVidSrc = hasVidSrc,
+                hasWebHost = hasWebHost,
+                onSelectMode = onSelectMode
+            )
         }
     }
 }
