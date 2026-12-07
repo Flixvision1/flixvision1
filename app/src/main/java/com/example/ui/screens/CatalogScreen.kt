@@ -92,7 +92,7 @@ fun CatalogScreen(
         viewModel.ensureLoaded()
     }
 
-    // Stop any active fling and reset grid to (0, 0) silently behind the pure black overlay
+    // Trigger refresh if not already active and smoothly scroll grid back to top on tab re-tap
     LaunchedEffect(refreshSignal) {
         if (viewModel.consumeRefreshSignal(refreshSignal)) {
             pendingTopReset = true
@@ -100,7 +100,7 @@ fun CatalogScreen(
                 viewModel.refreshWithIndicator()
             }
             if (gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 0) {
-                gridState.scrollToItem(0, 0)
+                gridState.animateScrollToItem(0, 0)
             }
         }
     }
