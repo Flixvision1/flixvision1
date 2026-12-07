@@ -59,8 +59,11 @@ private suspend fun ensureMinOverlayDuration(
     startedAtMs: Long,
     minDurationMs: Long = MIN_TAB_REFRESH_OVERLAY_MS
 ) {
-    val remaining = minDurationMs - (SystemClock.elapsedRealtime() - startedAtMs)
-    if (remaining > 0L) delay(remaining)
+    val elapsed = SystemClock.elapsedRealtime() - startedAtMs
+    val remaining = minDurationMs - elapsed
+    if (remaining > 0L) {
+        delay(remaining)
+    }
 }
 
 @Stable
@@ -168,7 +171,7 @@ class HomeViewModel(private val repository: MovieRepository) : ViewModel() {
             }
         }
         observeLocalLists()
-        loadFeed()
+        loadFeed(isRefresh = false, showCenteredRing = true)
     }
 
     private data class HomeLocalLists(
@@ -221,36 +224,36 @@ class HomeViewModel(private val repository: MovieRepository) : ViewModel() {
     fun loadFeed(isRefresh: Boolean = false, showCenteredRing: Boolean = false) {
         feedJob?.cancel()
         val hadSuccess = _uiState.value.feedState is UiState.Success
-        val keepBlackOverlay = showCenteredRing || !hadSuccess
+        val useBlackLoadingState = showCenteredRing || !hadSuccess
         val startedAtMs = SystemClock.elapsedRealtime()
-        _uiState.update {
-            if (isRefresh && it.feedState is UiState.Success) {
-                it.copy(
-                    isRefreshing = !showCenteredRing,
-                    showRefreshRing = showCenteredRing
-                )
-            } else {
-                it.copy(
+
+        _uiState.update { state ->
+            if (useBlackLoadingState) {
+                state.copy(
                     feedState = UiState.Loading,
                     isRefreshing = false,
-                    showRefreshRing = keepBlackOverlay
+                    showRefreshRing = true
+                )
+            } else if (isRefresh && state.feedState is UiState.Success) {
+                state.copy(
+                    isRefreshing = true,
+                    showRefreshRing = false
+                )
+            } else {
+                state.copy(
+                    feedState = UiState.Loading,
+                    isRefreshing = false,
+                    showRefreshRing = false
                 )
             }
         }
+
         feedJob = viewModelScope.launch {
             try {
                 val data = withContext(Dispatchers.IO) {
                     repository.fetchHomeFeed(cachedLanguage)
                 }
-                if (keepBlackOverlay) {
-                    // Mount updated feed behind the pure black overlay before fading it out
-                    _uiState.update {
-                        it.copy(
-                            feedState = UiState.Success(data),
-                            isRefreshing = false,
-                            showRefreshRing = true
-                        )
-                    }
+                if (useBlackLoadingState) {
                     ensureMinOverlayDuration(startedAtMs)
                 }
                 _uiState.update {
@@ -263,7 +266,7 @@ class HomeViewModel(private val repository: MovieRepository) : ViewModel() {
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                if (keepBlackOverlay) {
+                if (useBlackLoadingState) {
                     ensureMinOverlayDuration(startedAtMs)
                 }
                 _uiState.update { state ->
@@ -310,7 +313,7 @@ class CatalogViewModel(
     /** Loads initial page lazily if screen opens directly via state restore without a tab tap. */
     fun ensureLoaded() {
         val current = _uiState.value
-        if (current.items.isEmpty() && !current.isRefreshing && fetchJob?.isActive != true) {
+        if (current.items.isEmpty() && !current.isRefreshing && !current.isLoadingInitial && fetchJob?.isActive != true) {
             refreshWithIndicator()
         }
     }
@@ -334,7 +337,7 @@ class CatalogViewModel(
             it.copy(
                 items = emptyList(),
                 isLoadingInitial = true,
-                isRefreshing = false,
+                isRefreshing = true,
                 isLoadingMore = false,
                 currentPage = 0,
                 totalPages = 1,
@@ -344,19 +347,17 @@ class CatalogViewModel(
         fetchJob = viewModelScope.launch {
             try {
                 val pageResult = withContext(Dispatchers.IO) { fetchPage(1) }
-                // Mount updated grid behind the pure black overlay before fading it out
+                ensureMinOverlayDuration(startedAtMs)
                 _uiState.update {
                     it.copy(
                         items = pageResult.items,
                         isLoadingInitial = false,
-                        isRefreshing = true,
+                        isRefreshing = false,
                         currentPage = pageResult.page,
                         totalPages = pageResult.totalPages,
                         error = null
                     )
                 }
-                ensureMinOverlayDuration(startedAtMs)
-                _uiState.update { it.copy(isRefreshing = false) }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -374,11 +375,10 @@ class CatalogViewModel(
 
     fun refreshWithIndicator() {
         fetchJob?.cancel()
-        val hasExisting = _uiState.value.items.isNotEmpty()
         val startedAtMs = SystemClock.elapsedRealtime()
         _uiState.update {
             it.copy(
-                isLoadingInitial = !hasExisting,
+                isLoadingInitial = true,
                 isRefreshing = true,
                 isLoadingMore = false,
                 error = null
@@ -387,19 +387,17 @@ class CatalogViewModel(
         fetchJob = viewModelScope.launch {
             try {
                 val pageResult = withContext(Dispatchers.IO) { fetchPage(1) }
-                // Mount updated grid behind the pure black overlay before fading it out
+                ensureMinOverlayDuration(startedAtMs)
                 _uiState.update {
                     it.copy(
                         items = pageResult.items,
                         isLoadingInitial = false,
-                        isRefreshing = true,
+                        isRefreshing = false,
                         currentPage = pageResult.page,
                         totalPages = pageResult.totalPages,
                         error = null
                     )
                 }
-                ensureMinOverlayDuration(startedAtMs)
-                _uiState.update { it.copy(isRefreshing = false) }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -472,7 +470,6 @@ class SearchViewModel(private val repository: MovieRepository) : ViewModel() {
             val prefs = repository.preferencesFlow.first()
             _uiState.update { it.copy(globalSearch = prefs.globalSearchEnabled) }
         }
-        // Genres load lazily when Search is opened via resetForFreshEntry() to keep cold start fast
     }
 
     fun consumeResetSignal(signal: Int): Boolean {
@@ -481,10 +478,6 @@ class SearchViewModel(private val repository: MovieRepository) : ViewModel() {
         return true
     }
 
-    /**
-     * Resets Search to a crisp, fresh idle state (empty query, no stale genre/results/errors)
-     * whenever the user enters or returns to Search from another section.
-     */
     fun resetForFreshEntry() {
         searchJob?.cancel()
         pageJob?.cancel()
@@ -912,8 +905,6 @@ class DetailViewModel(
 
         seasonFetchJob?.cancel()
         seasonFetchJob = viewModelScope.launch {
-            // Preserve previous seasonDetail while fetching so episode container stays height-stable
-            // and Cast / You may also like never jump or disrupt the screen.
             _uiState.update {
                 it.copy(
                     selectedSeasonNumber = seasonNumber,
@@ -1033,7 +1024,6 @@ class PlayerViewModel(
     }
 
     private fun loadSavedResumeAndResolve() {
-        // Start resolving immediately when the caller provided an explicit server ID
         val explicitServer = args.initialServerId.isNotBlank()
         if (explicitServer) {
             resolveForServer(_uiState.value.activeServer, forceRefresh = false)
