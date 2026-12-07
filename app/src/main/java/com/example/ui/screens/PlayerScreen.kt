@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Build
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -40,17 +42,20 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Forward10
-import androidx.compose.material.icons.filled.Language
-import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -117,26 +122,22 @@ private const val PLAYER_MAX_BUFFER_MS = 15_000
 private const val PLAYER_START_BUFFER_MS = 1_500
 private const val PLAYER_REBUFFER_MS = 2_500
 private const val PLAYER_BACK_BUFFER_MS = 3_000
-private const val PLAYER_TARGET_BUFFER_BYTES = 12 * 1024 * 1024 // Memory-only 12 MB RAM buffer, 0 MB disk cache
+private const val PLAYER_TARGET_BUFFER_BYTES = 12 * 1024 * 1024
 private const val DEFAULT_ENCODED_HOST = "aHR0cHM6Ly92aXhzcmMudG8="
 private const val VIDSRC_EMBED_HOST = "https://vidsrc.mov"
 private const val VIDSRC_ONLINE_HOST = "https://vidsrc.online"
 
-private enum class ActivePlayerMode {
-    VIDSRC,
-    ONLINE,
-    WEB,
-    EXO
+private enum class ActivePlayerMode(val label: String) {
+    VIDSRC("VidSrc"),
+    ONLINE("VidSrc Online"),
+    WEB("Web Embed"),
+    EXO("ExoPlayer")
 }
 
 private fun resolveDefaultStreamHost(): String = runCatching {
     String(Base64.decode(DEFAULT_ENCODED_HOST, Base64.DEFAULT), Charsets.UTF_8).trim()
 }.getOrDefault("")
 
-/**
- * Builds an HTTPS embed playback URL at runtime from a caller-supplied [host] and [args].
- * Returns an empty string when [host] is blank/invalid, non-HTTPS, or [args.tmdbId] is not positive.
- */
 fun buildDynamicStreamUrl(
     host: String,
     args: PlayerLaunchArgs,
@@ -187,11 +188,6 @@ fun buildDynamicStreamUrl(
     return builder.build().toString()
 }
 
-/**
- * Builds the official VidSrc embed URL:
- * - Movie: https://vidsrc.mov/embed/movie/{tmdbId}
- * - TV: https://vidsrc.mov/embed/tv/{tmdbId}/{season}/{episode}
- */
 fun buildVidSrcEmbedUrl(
     args: PlayerLaunchArgs,
     startAtSeconds: Long = 0L
@@ -216,11 +212,6 @@ fun buildVidSrcEmbedUrl(
     return builder.build().toString()
 }
 
-/**
- * Builds the vidsrc.online embed URL:
- * - Movie: https://vidsrc.online/embed/movie/{tmdbId}
- * - TV: https://vidsrc.online/embed/tv/{tmdbId}/{season}/{episode}
- */
 fun buildVidSrcOnlineUrl(
     args: PlayerLaunchArgs
 ): String {
@@ -239,6 +230,30 @@ fun buildVidSrcOnlineUrl(
             .appendPath(args.tmdbId.toString())
     }
     return builder.build().toString()
+}
+
+private fun openInExternalPlayer(
+    context: Context,
+    streamUrl: String,
+    title: String
+) {
+    if (streamUrl.isBlank()) return
+    val uri = Uri.parse(streamUrl)
+    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, "video/*")
+        putExtra(Intent.EXTRA_TITLE, title)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    val chooser = Intent.createChooser(viewIntent, "Open with external player").apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching { context.startActivity(chooser) }
+        .onFailure {
+            val fallback = Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(fallback) }
+        }
 }
 
 @OptIn(UnstableApi::class)
@@ -291,14 +306,14 @@ fun PlayerScreen(
     val durationState = remember { mutableLongStateOf(0L) }
     var isSeeking by remember { mutableStateOf(false) }
     var controlsVisible by remember { mutableStateOf(true) }
+    var controlsLocked by remember { mutableStateOf(false) }
+    var settingsDrawerOpen by remember { mutableStateOf(false) }
     var lastInteractionTick by remember { mutableIntStateOf(0) }
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
     var reloadCounter by remember { mutableIntStateOf(0) }
     var pendingSeekMs by remember { mutableLongStateOf(0L) }
     var initialResumeApplied by remember { mutableStateOf(false) }
 
-    // Keep Landscape locked smoothly for the entire PlayerScreen session and restore once on exit,
-    // avoiding re-triggering orientation changes when switching between player modes.
     DisposableEffect(context) {
         val activity = context.findActivity()
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
@@ -478,6 +493,7 @@ fun PlayerScreen(
     val latestControlsVisible by rememberUpdatedState(controlsVisible)
     val latestIsSeeking by rememberUpdatedState(isSeeking)
     val latestUseWebEmbed by rememberUpdatedState(useWebEmbed)
+    val latestSettingsOpen by rememberUpdatedState(settingsDrawerOpen)
 
     LaunchedEffect(exoPlayer) {
         var tick = 0
@@ -502,6 +518,8 @@ fun PlayerScreen(
     LaunchedEffect(
         useWebEmbed,
         controlsVisible,
+        controlsLocked,
+        settingsDrawerOpen,
         isPlaying,
         isSeeking,
         playbackError,
@@ -510,6 +528,8 @@ fun PlayerScreen(
     ) {
         if (!useWebEmbed &&
             controlsVisible &&
+            !controlsLocked &&
+            !settingsDrawerOpen &&
             isPlaying &&
             !isSeeking &&
             playbackError == null &&
@@ -535,6 +555,36 @@ fun PlayerScreen(
         else -> strings.aspectFit
     }
 
+    val webStartAtSeconds = remember(args.startAtSeconds, state.savedResumeMs, state.resumeLoaded) {
+        val fromDbSec = if (state.resumeLoaded && state.savedResumeMs > 5_000L) {
+            state.savedResumeMs / 1000L
+        } else {
+            0L
+        }
+        if (fromDbSec > 0L) fromDbSec else args.startAtSeconds.coerceAtLeast(0L)
+    }
+
+    val currentEmbedUrl = remember(activeMode, effectiveHost, args, webStartAtSeconds, reloadCounter) {
+        when (activeMode) {
+            ActivePlayerMode.VIDSRC -> buildVidSrcEmbedUrl(args = args, startAtSeconds = webStartAtSeconds)
+            ActivePlayerMode.ONLINE -> buildVidSrcOnlineUrl(args = args)
+            ActivePlayerMode.WEB -> buildDynamicStreamUrl(
+                host = effectiveHost,
+                args = args,
+                startAtSeconds = webStartAtSeconds
+            )
+            ActivePlayerMode.EXO -> ""
+        }
+    }
+
+    val externalStreamTarget = remember(activeMode, currentEmbedUrl, resolvedStream) {
+        when {
+            activeMode == ActivePlayerMode.EXO && resolvedStream != null -> resolvedStream.streamUrl
+            currentEmbedUrl.isNotBlank() -> currentEmbedUrl
+            else -> resolvedStream?.streamUrl.orEmpty()
+        }
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -543,49 +593,24 @@ fun PlayerScreen(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
             ) {
-                controlsVisible = !controlsVisible
-                lastInteractionTick++
+                if (settingsDrawerOpen) {
+                    settingsDrawerOpen = false
+                } else {
+                    controlsVisible = !controlsVisible
+                    lastInteractionTick++
+                }
             }
             .testTag("player_screen")
     ) {
-        val webStartAtSeconds = remember(args.startAtSeconds, state.savedResumeMs, state.resumeLoaded) {
-            val fromDbSec = if (state.resumeLoaded && state.savedResumeMs > 5_000L) {
-                state.savedResumeMs / 1000L
-            } else {
-                0L
-            }
-            if (fromDbSec > 0L) fromDbSec else args.startAtSeconds.coerceAtLeast(0L)
-        }
-
-        val currentEmbedUrl = remember(activeMode, effectiveHost, args, webStartAtSeconds, reloadCounter) {
-            when (activeMode) {
-                ActivePlayerMode.VIDSRC -> buildVidSrcEmbedUrl(args = args, startAtSeconds = webStartAtSeconds)
-                ActivePlayerMode.ONLINE -> buildVidSrcOnlineUrl(args = args)
-                ActivePlayerMode.WEB -> buildDynamicStreamUrl(
-                    host = effectiveHost,
-                    args = args,
-                    startAtSeconds = webStartAtSeconds
-                )
-                ActivePlayerMode.EXO -> ""
-            }
-        }
-
         if (useWebEmbed && currentEmbedUrl.isNotBlank()) {
-            EmbedWebPlayer(
+            CleanWebPlayerView(
                 url = currentEmbedUrl,
                 isReadyToLoad = state.resumeLoaded,
                 title = args.title,
                 subtitle = subtitleText,
-                activeMode = activeMode,
-                hasVidSrc = hasValidVidSrcUrl,
-                hasOnline = hasValidVidSrcOnlineUrl,
-                hasWebHost = hasValidStreamHost,
+                externalUrl = externalStreamTarget,
                 onNavigateBack = onNavigateBack,
-                onSelectMode = { targetMode ->
-                    if (activeMode != targetMode) {
-                        activeMode = targetMode
-                    }
-                },
+                onOpenExternal = { openInExternalPlayer(context, externalStreamTarget, args.title) },
                 modifier = Modifier.fillMaxSize()
             )
         } else {
@@ -631,8 +656,34 @@ fun PlayerScreen(
                 }
             }
 
+            if (controlsLocked) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .navigationBarsPadding()
+                        .padding(end = 20.dp, bottom = 18.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.65f))
+                        .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                        .clickable {
+                            controlsLocked = false
+                            controlsVisible = true
+                            lastInteractionTick++
+                        }
+                        .padding(10.dp)
+                        .testTag("player_unlock_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Lock,
+                        contentDescription = "Unlock controls",
+                        tint = TealAccent,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
             AnimatedVisibility(
-                visible = resolvedStream != null && controlsVisible && playbackError == null,
+                visible = resolvedStream != null && controlsVisible && !controlsLocked && playbackError == null,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier.fillMaxSize()
@@ -644,18 +695,19 @@ fun PlayerScreen(
                             Brush.verticalGradient(
                                 colorStops = arrayOf(
                                     0.0f to Color.Black.copy(alpha = 0.78f),
-                                    0.25f to Color.Black.copy(alpha = 0.20f),
-                                    0.70f to Color.Black.copy(alpha = 0.24f),
-                                    1.0f to Color.Black.copy(alpha = 0.85f)
+                                    0.25f to Color.Black.copy(alpha = 0.16f),
+                                    0.72f to Color.Black.copy(alpha = 0.20f),
+                                    1.0f to Color.Black.copy(alpha = 0.86f)
                                 )
                             )
                         )
                 ) {
+                    // Clean top bar: Back + Title/Year on left, External Player button on right
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .statusBarsPadding()
-                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
                             .align(Alignment.TopCenter),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -668,14 +720,14 @@ fun PlayerScreen(
                                 onNavigateBack()
                             },
                             modifier = Modifier
-                                .size(48.dp)
+                                .size(44.dp)
                                 .testTag("player_back_button")
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                                 contentDescription = strings.back,
                                 tint = PureWhite,
-                                modifier = Modifier.size(26.dp)
+                                modifier = Modifier.size(25.dp)
                             )
                         }
 
@@ -700,30 +752,32 @@ fun PlayerScreen(
                             }
                         }
 
-                        Spacer(modifier = Modifier.width(8.dp))
-
-                        PlayerSwitcherRow(
-                            activeMode = ActivePlayerMode.EXO,
-                            hasVidSrc = hasValidVidSrcUrl,
-                            hasOnline = hasValidVidSrcOnlineUrl,
-                            hasWebHost = hasValidStreamHost,
-                            onSelectMode = { targetMode ->
-                                if (targetMode != ActivePlayerMode.EXO) {
+                        if (externalStreamTarget.isNotBlank()) {
+                            IconButton(
+                                onClick = {
                                     lastInteractionTick++
-                                    viewModel.persistProgress(
-                                        positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
-                                        durationMs = exoPlayer.duration.coerceAtLeast(0L)
-                                    )
-                                    activeMode = targetMode
-                                }
+                                    exoPlayer.pause()
+                                    openInExternalPlayer(context, externalStreamTarget, args.title)
+                                },
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .testTag("player_external_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.OpenInNew,
+                                    contentDescription = "External player",
+                                    tint = PureWhite,
+                                    modifier = Modifier.size(22.dp)
+                                )
                             }
-                        )
+                        }
                     }
 
+                    // Center transport controls: Rewind 10s, Play/Pause, Forward 10s
                     if (!isBuffering) {
                         Row(
                             modifier = Modifier.align(Alignment.Center),
-                            horizontalArrangement = Arrangement.spacedBy(32.dp),
+                            horizontalArrangement = Arrangement.spacedBy(34.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             IconButton(
@@ -734,9 +788,7 @@ fun PlayerScreen(
                                     currentPositionState.longValue = target
                                 },
                                 modifier = Modifier
-                                    .size(56.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.Black.copy(alpha = 0.42f))
+                                    .size(54.dp)
                                     .testTag("player_rewind_button")
                             ) {
                                 Icon(
@@ -764,16 +816,14 @@ fun PlayerScreen(
                                     }
                                 },
                                 modifier = Modifier
-                                    .size(72.dp)
-                                    .clip(CircleShape)
-                                    .background(PureWhite)
+                                    .size(64.dp)
                                     .testTag("player_play_pause_button")
                             ) {
                                 Icon(
                                     imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                                     contentDescription = "Play or pause",
-                                    tint = OnWhiteButton,
-                                    modifier = Modifier.size(40.dp)
+                                    tint = PureWhite,
+                                    modifier = Modifier.size(42.dp)
                                 )
                             }
 
@@ -787,9 +837,7 @@ fun PlayerScreen(
                                     currentPositionState.longValue = target
                                 },
                                 modifier = Modifier
-                                    .size(56.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.Black.copy(alpha = 0.42f))
+                                    .size(54.dp)
                                     .testTag("player_forward_button")
                             ) {
                                 Icon(
@@ -802,12 +850,13 @@ fun PlayerScreen(
                         }
                     }
 
+                    // Bottom bar: Timeline + Time on left, Lock + Next Episode + Settings on right
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = 14.dp)
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
                     ) {
                         PlayerTimelineSection(
                             currentPositionProvider = { currentPositionState.longValue },
@@ -826,37 +875,28 @@ fun PlayerScreen(
                             },
                             trailingActions = {
                                 Row(
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    PlayerMiniChip(
-                                        icon = Icons.Filled.Speed,
-                                        label = "${state.playbackSpeed}x",
+                                    IconButton(
                                         onClick = {
-                                            lastInteractionTick++
-                                            viewModel.cyclePlaybackSpeed()
+                                            controlsLocked = true
+                                            controlsVisible = false
                                         },
-                                        tag = "player_speed_button"
-                                    )
-
-                                    PlayerMiniChip(
-                                        icon = Icons.Filled.AspectRatio,
-                                        label = resizeLabel,
-                                        onClick = {
-                                            lastInteractionTick++
-                                            resizeMode = when (resizeMode) {
-                                                AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                                                AspectRatioFrameLayout.RESIZE_MODE_FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                                                else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-                                            }
-                                        },
-                                        tag = "player_aspect_button"
-                                    )
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .testTag("player_lock_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.LockOpen,
+                                            contentDescription = "Lock controls",
+                                            tint = PureWhite,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
 
                                     state.nextEpisode?.let { nextEp ->
-                                        PlayerMiniChip(
-                                            icon = Icons.Filled.SkipNext,
-                                            label = strings.nextEpisode,
+                                        IconButton(
                                             onClick = {
                                                 viewModel.persistProgress(
                                                     positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
@@ -864,12 +904,149 @@ fun PlayerScreen(
                                                 )
                                                 onPlayNextEpisode(nextEp, state.activeServer)
                                             },
-                                            tag = "player_next_episode_button"
+                                            modifier = Modifier
+                                                .size(36.dp)
+                                                .testTag("player_next_episode_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.SkipNext,
+                                                contentDescription = strings.nextEpisode,
+                                                tint = PureWhite,
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                        }
+                                    }
+
+                                    IconButton(
+                                        onClick = {
+                                            settingsDrawerOpen = true
+                                            lastInteractionTick++
+                                        },
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .testTag("player_settings_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Settings,
+                                            contentDescription = "Settings",
+                                            tint = PureWhite,
+                                            modifier = Modifier.size(21.dp)
                                         )
                                     }
                                 }
                             }
                         )
+                    }
+                }
+            }
+
+            // Clean side Settings drawer for player mode, speed, aspect, and external player
+            AnimatedVisibility(
+                visible = settingsDrawerOpen,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.50f))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { settingsDrawerOpen = false }
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .fillMaxHeight()
+                            .width(290.dp)
+                            .background(Color(0xFF181818))
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 16.dp, vertical = 14.dp)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {}
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Settings",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = PureWhite
+                            )
+                            IconButton(
+                                onClick = { settingsDrawerOpen = false },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "Close",
+                                    tint = PureWhite
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
+
+                        SettingsRowItem(
+                            title = "Source / Player",
+                            value = activeMode.label,
+                            onClick = {
+                                val modes = buildList {
+                                    if (hasValidVidSrcUrl) add(ActivePlayerMode.VIDSRC)
+                                    if (hasValidVidSrcOnlineUrl) add(ActivePlayerMode.ONLINE)
+                                    if (hasValidStreamHost) add(ActivePlayerMode.WEB)
+                                    add(ActivePlayerMode.EXO)
+                                }
+                                if (modes.size > 1) {
+                                    val idx = modes.indexOf(activeMode)
+                                    val nextMode = modes[(idx + 1) % modes.size]
+                                    if (nextMode != ActivePlayerMode.EXO) {
+                                        viewModel.persistProgress(
+                                            positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                                            durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                                        )
+                                    }
+                                    activeMode = nextMode
+                                }
+                            }
+                        )
+
+                        SettingsRowItem(
+                            title = "Speed",
+                            value = "${state.playbackSpeed}x",
+                            onClick = { viewModel.cyclePlaybackSpeed() }
+                        )
+
+                        SettingsRowItem(
+                            title = "Aspect Ratio",
+                            value = resizeLabel,
+                            onClick = {
+                                resizeMode = when (resizeMode) {
+                                    AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                                    AspectRatioFrameLayout.RESIZE_MODE_FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                    else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                }
+                            }
+                        )
+
+                        if (externalStreamTarget.isNotBlank()) {
+                            SettingsRowItem(
+                                title = "External Player",
+                                value = "Open",
+                                onClick = {
+                                    settingsDrawerOpen = false
+                                    exoPlayer.pause()
+                                    openInExternalPlayer(context, externalStreamTarget, args.title)
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -898,142 +1075,49 @@ fun PlayerScreen(
 }
 
 @Composable
-private fun PlayerSwitcherRow(
-    activeMode: ActivePlayerMode,
-    hasVidSrc: Boolean,
-    hasOnline: Boolean,
-    hasWebHost: Boolean,
-    onSelectMode: (ActivePlayerMode) -> Unit
+private fun SettingsRowItem(
+    title: String,
+    value: String,
+    onClick: () -> Unit
 ) {
     Row(
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 14.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        if (hasVidSrc) {
-            val selected = activeMode == ActivePlayerMode.VIDSRC
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(if (selected) TealAccent.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.14f))
-                    .border(
-                        1.dp,
-                        if (selected) TealAccent else Color.White.copy(alpha = 0.28f),
-                        RoundedCornerShape(18.dp)
-                    )
-                    .clickable { onSelectMode(ActivePlayerMode.VIDSRC) }
-                    .padding(horizontal = 10.dp, vertical = 7.dp)
-                    .testTag("player_vidsrc_mode_button"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.LiveTv,
-                    contentDescription = "VidSrc player",
-                    tint = TealAccent,
-                    modifier = Modifier.size(15.dp)
-                )
-                Text(
-                    text = "VidSrc",
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = PureWhite
-                )
-            }
-        }
-
-        if (hasOnline) {
-            val selected = activeMode == ActivePlayerMode.ONLINE
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(if (selected) TealAccent.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.14f))
-                    .border(
-                        1.dp,
-                        if (selected) TealAccent else Color.White.copy(alpha = 0.28f),
-                        RoundedCornerShape(18.dp)
-                    )
-                    .clickable { onSelectMode(ActivePlayerMode.ONLINE) }
-                    .padding(horizontal = 10.dp, vertical = 7.dp)
-                    .testTag("player_online_mode_button"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = "Online",
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = PureWhite
-                )
-            }
-        }
-
-        if (hasWebHost) {
-            val selected = activeMode == ActivePlayerMode.WEB
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(if (selected) TealAccent.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.14f))
-                    .border(
-                        1.dp,
-                        if (selected) TealAccent else Color.White.copy(alpha = 0.28f),
-                        RoundedCornerShape(18.dp)
-                    )
-                    .clickable { onSelectMode(ActivePlayerMode.WEB) }
-                    .padding(horizontal = 10.dp, vertical = 7.dp)
-                    .testTag("player_web_mode_button"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Language,
-                    contentDescription = "Web player",
-                    tint = TealAccent,
-                    modifier = Modifier.size(15.dp)
-                )
-                Text(
-                    text = "Web",
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = PureWhite
-                )
-            }
-        }
-
-        val exoSelected = activeMode == ActivePlayerMode.EXO
-        Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(18.dp))
-                .background(if (exoSelected) TealAccent.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.14f))
-                .border(
-                    1.dp,
-                    if (exoSelected) TealAccent else Color.White.copy(alpha = 0.28f),
-                    RoundedCornerShape(18.dp)
-                )
-                .clickable { onSelectMode(ActivePlayerMode.EXO) }
-                .padding(horizontal = 11.dp, vertical = 7.dp)
-                .testTag("player_web_exo_button"),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
+        Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = "Exo",
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                text = title,
+                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
                 color = PureWhite
             )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodySmall,
+                color = TealAccent
+            )
         }
+        Icon(
+            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            contentDescription = null,
+            tint = TextSecondary
+        )
     }
 }
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun EmbedWebPlayer(
+private fun CleanWebPlayerView(
     url: String,
     isReadyToLoad: Boolean,
     title: String,
     subtitle: String,
-    activeMode: ActivePlayerMode,
-    hasVidSrc: Boolean,
-    hasOnline: Boolean,
-    hasWebHost: Boolean,
+    externalUrl: String,
     onNavigateBack: () -> Unit,
-    onSelectMode: (ActivePlayerMode) -> Unit,
+    onOpenExternal: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val strings = LocalAppStrings.current
@@ -1165,24 +1249,24 @@ private fun EmbedWebPlayer(
                 .statusBarsPadding()
                 .background(
                     Brush.verticalGradient(
-                        colors = listOf(Color.Black.copy(alpha = 0.82f), Color.Transparent)
+                        colors = listOf(Color.Black.copy(alpha = 0.78f), Color.Transparent)
                     )
                 )
-                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .padding(horizontal = 14.dp, vertical = 10.dp)
                 .align(Alignment.TopCenter),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(
                 onClick = onNavigateBack,
                 modifier = Modifier
-                    .size(48.dp)
+                    .size(44.dp)
                     .testTag("player_web_back_button")
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                     contentDescription = strings.back,
                     tint = PureWhite,
-                    modifier = Modifier.size(26.dp)
+                    modifier = Modifier.size(25.dp)
                 )
             }
 
@@ -1217,56 +1301,33 @@ private fun EmbedWebPlayer(
                     }
                 },
                 modifier = Modifier
-                    .size(48.dp)
+                    .size(44.dp)
                     .testTag("player_web_reload_button")
             ) {
                 Icon(
                     imageVector = Icons.Filled.Refresh,
                     contentDescription = strings.retry,
                     tint = PureWhite,
-                    modifier = Modifier.size(22.dp)
+                    modifier = Modifier.size(21.dp)
                 )
             }
 
-            PlayerSwitcherRow(
-                activeMode = activeMode,
-                hasVidSrc = hasVidSrc,
-                hasOnline = hasOnline,
-                hasWebHost = hasWebHost,
-                onSelectMode = onSelectMode
-            )
+            if (externalUrl.isNotBlank()) {
+                IconButton(
+                    onClick = onOpenExternal,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .testTag("player_web_external_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.OpenInNew,
+                        contentDescription = "External player",
+                        tint = PureWhite,
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
+            }
         }
-    }
-}
-
-@Composable
-private fun PlayerMiniChip(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String,
-    onClick: () -> Unit,
-    tag: String
-) {
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(Color.White.copy(alpha = 0.14f))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 6.dp)
-            .testTag(tag),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = PureWhite,
-            modifier = Modifier.size(15.dp)
-        )
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-            color = PureWhite
-        )
     }
 }
 
