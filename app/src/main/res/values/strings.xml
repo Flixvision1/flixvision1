@@ -1,0 +1,29 @@
+<resources>
+    <string name="app_name">Flix Vision</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_movies">Movies</string>
+    <string name="nav_tv_shows">TV Shows</string>
+    <string name="nav_favorites">Favorites</string>
+    <string name="nav_settings">Settings</string>
+    <string name="action_watch_now">Watch Now</string>
+    <string name="action_trailer">Trailer</string>
+    <string name="action_search">Search</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_cancel">CANCEL</string>
+    <string name="action_back">Back</string>
+    <string name="action_clear">Clear</string>
+    <string name="action_voice_search">Voice search</string>
+    <string name="action_toggle_favorite">Toggle favorite</string>
+    <string name="action_sort_favorites">Sort favorites</string>
+    <string name="action_reorder_favorites">Reorder favorites</string>
+    <string name="action_switch_server">Switch server</string>
+    <string name="action_play_pause">Play or pause</string>
+    <string name="action_rewind_10">Rewind 10 seconds</string>
+    <string name="action_forward_10">Forward 10 seconds</string>
+    <string name="action_resize_mode">Change aspect ratio</string>
+    <string name="search_placeholder">Search movies, TV shows</string>
+    <string name="search_global_label">Global search</string>
+    <string name="tmdb_attribution">This product uses the TMDB API but is not endorsed or certified by TMDB.</string>
+    <string name="error_voice_unavailable">Voice search is not available on this device.</string>
+    <string name="error_trailer_unavailable">No official trailer available for this title.</string>
+</resources>

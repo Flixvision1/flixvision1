@@ -1,0 +1,6 @@
+{
+  "name": "Flix Vision",
+  "description": "Movie and TV series discovery and streaming app powered by TMDB with bilingual English and Kurdish Sorani (RTL) support, local Room watchlist and watch progress, and Media3 ExoPlayer playback.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
