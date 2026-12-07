@@ -1,5 +1,10 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -66,23 +71,18 @@ fun HomeScreen(
         { viewModel.loadFeed(isRefresh = false, showCenteredRing = true) }
     }
 
-    // Consume refresh signal once (tracked inside HomeViewModel so Back never re-refreshes).
-    // Triggers refresh if not already active and smoothly scrolls back to top.
     LaunchedEffect(refreshSignal) {
         if (viewModel.consumeRefreshSignal(refreshSignal)) {
             pendingTopReset = true
             if (!state.showRefreshRing && state.feedState !is UiState.Loading) {
                 viewModel.loadFeed(isRefresh = true, showCenteredRing = true)
             }
-            if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
-                listState.animateScrollToItem(0, 0)
-            }
         }
     }
 
     val showBlackOverlay = state.feedState is UiState.Loading || state.showRefreshRing
 
-    // Guarantee screen sits cleanly at the very top (0, 0) as the refresh overlay fades out
+    // Reset scroll position to top cleanly before the black loading overlay fades out
     LaunchedEffect(showBlackOverlay) {
         if (!showBlackOverlay && pendingTopReset) {
             pendingTopReset = false
@@ -203,7 +203,6 @@ fun HomeScreen(
             }
         }
 
-        // Pure transparent floating TMDB mark + profile chip + Search icon (zero dark top bar)
         FloatingHomeHeader(
             profileName = activeProfile.name,
             profileColor = activeProfile.colorOption.color,
@@ -212,11 +211,17 @@ fun HomeScreen(
             modifier = Modifier.align(Alignment.TopCenter)
         )
 
-        // Solid pure black (#000000) loading & refresh overlay showing ONLY the spinning ring
-        SolidBlackLoadingOverlay(
+        AnimatedVisibility(
             visible = showBlackOverlay,
-            ringTestTag = "home_loading_ring",
-            bottomClearance = bottomClearance
-        )
+            enter = fadeIn(animationSpec = tween(durationMillis = 120, easing = FastOutSlowInEasing)),
+            exit = fadeOut(animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            SolidBlackLoadingOverlay(
+                visible = true,
+                ringTestTag = "home_loading_ring",
+                bottomClearance = bottomClearance
+            )
+        }
     }
 }
