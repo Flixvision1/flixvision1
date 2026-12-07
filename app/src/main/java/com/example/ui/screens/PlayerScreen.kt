@@ -120,9 +120,11 @@ private const val PLAYER_BACK_BUFFER_MS = 3_000
 private const val PLAYER_TARGET_BUFFER_BYTES = 12 * 1024 * 1024 // Memory-only 12 MB RAM buffer, 0 MB disk cache
 private const val DEFAULT_ENCODED_HOST = "aHR0cHM6Ly92aXhzcmMudG8="
 private const val VIDSRC_EMBED_HOST = "https://vidsrc.mov"
+private const val VIDSRC_ONLINE_HOST = "https://vidsrc.online"
 
 private enum class ActivePlayerMode {
     VIDSRC,
+    ONLINE,
     WEB,
     EXO
 }
@@ -214,6 +216,31 @@ fun buildVidSrcEmbedUrl(
     return builder.build().toString()
 }
 
+/**
+ * Builds the vidsrc.online embed URL:
+ * - Movie: https://vidsrc.online/embed/movie/{tmdbId}
+ * - TV: https://vidsrc.online/embed/tv/{tmdbId}/{season}/{episode}
+ */
+fun buildVidSrcOnlineUrl(
+    args: PlayerLaunchArgs
+): String {
+    if (args.tmdbId <= 0) return ""
+    val baseUri = Uri.parse(VIDSRC_ONLINE_HOST)
+    val builder = baseUri.buildUpon().appendPath("embed")
+    if (args.mediaType == MediaType.TV) {
+        builder
+            .appendPath("tv")
+            .appendPath(args.tmdbId.toString())
+            .appendPath(args.routeSeason.toString())
+            .appendPath(args.routeEpisode.toString())
+    } else {
+        builder
+            .appendPath("movie")
+            .appendPath(args.tmdbId.toString())
+    }
+    return builder.build().toString()
+}
+
 @OptIn(UnstableApi::class)
 @Composable
 fun PlayerScreen(
@@ -240,11 +267,15 @@ fun PlayerScreen(
     val hasValidVidSrcUrl = remember(args) {
         buildVidSrcEmbedUrl(args, 0L).isNotBlank()
     }
+    val hasValidVidSrcOnlineUrl = remember(args) {
+        buildVidSrcOnlineUrl(args).isNotBlank()
+    }
 
-    var activeMode by remember(args, hasValidVidSrcUrl, hasValidStreamHost, startInWebMode) {
+    var activeMode by remember(args, hasValidVidSrcUrl, hasValidVidSrcOnlineUrl, hasValidStreamHost, startInWebMode) {
         mutableStateOf(
             when {
                 hasValidVidSrcUrl -> ActivePlayerMode.VIDSRC
+                hasValidVidSrcOnlineUrl -> ActivePlayerMode.ONLINE
                 startInWebMode && hasValidStreamHost -> ActivePlayerMode.WEB
                 else -> ActivePlayerMode.EXO
             }
@@ -267,7 +298,7 @@ fun PlayerScreen(
     var initialResumeApplied by remember { mutableStateOf(false) }
 
     // Keep Landscape locked smoothly for the entire PlayerScreen session and restore once on exit,
-    // avoiding re-triggering orientation changes when switching between VidSrc, Web, and Exo.
+    // avoiding re-triggering orientation changes when switching between player modes.
     DisposableEffect(context) {
         val activity = context.findActivity()
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
@@ -529,6 +560,7 @@ fun PlayerScreen(
         val currentEmbedUrl = remember(activeMode, effectiveHost, args, webStartAtSeconds, reloadCounter) {
             when (activeMode) {
                 ActivePlayerMode.VIDSRC -> buildVidSrcEmbedUrl(args = args, startAtSeconds = webStartAtSeconds)
+                ActivePlayerMode.ONLINE -> buildVidSrcOnlineUrl(args = args)
                 ActivePlayerMode.WEB -> buildDynamicStreamUrl(
                     host = effectiveHost,
                     args = args,
@@ -546,6 +578,7 @@ fun PlayerScreen(
                 subtitle = subtitleText,
                 activeMode = activeMode,
                 hasVidSrc = hasValidVidSrcUrl,
+                hasOnline = hasValidVidSrcOnlineUrl,
                 hasWebHost = hasValidStreamHost,
                 onNavigateBack = onNavigateBack,
                 onSelectMode = { targetMode ->
@@ -672,6 +705,7 @@ fun PlayerScreen(
                         PlayerSwitcherRow(
                             activeMode = ActivePlayerMode.EXO,
                             hasVidSrc = hasValidVidSrcUrl,
+                            hasOnline = hasValidVidSrcOnlineUrl,
                             hasWebHost = hasValidStreamHost,
                             onSelectMode = { targetMode ->
                                 if (targetMode != ActivePlayerMode.EXO) {
@@ -867,6 +901,7 @@ fun PlayerScreen(
 private fun PlayerSwitcherRow(
     activeMode: ActivePlayerMode,
     hasVidSrc: Boolean,
+    hasOnline: Boolean,
     hasWebHost: Boolean,
     onSelectMode: (ActivePlayerMode) -> Unit
 ) {
@@ -899,6 +934,31 @@ private fun PlayerSwitcherRow(
                 )
                 Text(
                     text = "VidSrc",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = PureWhite
+                )
+            }
+        }
+
+        if (hasOnline) {
+            val selected = activeMode == ActivePlayerMode.ONLINE
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(if (selected) TealAccent.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.14f))
+                    .border(
+                        1.dp,
+                        if (selected) TealAccent else Color.White.copy(alpha = 0.28f),
+                        RoundedCornerShape(18.dp)
+                    )
+                    .clickable { onSelectMode(ActivePlayerMode.ONLINE) }
+                    .padding(horizontal = 10.dp, vertical = 7.dp)
+                    .testTag("player_online_mode_button"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "Online",
                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                     color = PureWhite
                 )
@@ -970,6 +1030,7 @@ private fun EmbedWebPlayer(
     subtitle: String,
     activeMode: ActivePlayerMode,
     hasVidSrc: Boolean,
+    hasOnline: Boolean,
     hasWebHost: Boolean,
     onNavigateBack: () -> Unit,
     onSelectMode: (ActivePlayerMode) -> Unit,
@@ -1170,6 +1231,7 @@ private fun EmbedWebPlayer(
             PlayerSwitcherRow(
                 activeMode = activeMode,
                 hasVidSrc = hasVidSrc,
+                hasOnline = hasOnline,
                 hasWebHost = hasWebHost,
                 onSelectMode = onSelectMode
             )
@@ -1315,4 +1377,3 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     is ContextWrapper -> baseContext.findActivity()
     else -> null
 }
-
