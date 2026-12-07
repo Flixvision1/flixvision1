@@ -328,11 +328,12 @@ fun FlixVisionApp(container: FlixAppContainer) {
                     FlixRoutes.HOME -> {
                         homeHaloToken++
                         if (alreadyOnRoute && !leavingSearch) {
-                            // Re-tapping active Home tab scrolls to top and refreshes
+                            // Re-tapping active Home tab triggers refresh + smooth scroll to top
                             homeViewModel.loadFeed(isRefresh = true, showCenteredRing = true)
                             homeRefreshSignal++
                         } else if (!alreadyOnRoute) {
-                            // Instant switch using retained HomeViewModel state (zero forced black screen)
+                            // Switching to Home triggers black refresh overlay synchronously before navigating
+                            homeViewModel.loadFeed(isRefresh = true, showCenteredRing = true)
                             navController.navigate(FlixRoutes.HOME) {
                                 popUpTo(navController.graph.findStartDestination().id) {
                                     saveState = true
@@ -346,12 +347,12 @@ fun FlixVisionApp(container: FlixAppContainer) {
                     FlixRoutes.MOVIES -> {
                         moviesHaloToken++
                         if (alreadyOnRoute && !leavingSearch) {
-                            // Re-tapping active Movies tab scrolls to top and refreshes
+                            // Re-tapping active Movies tab triggers refresh + smooth scroll to top
                             moviesCatalogViewModel.refreshWithIndicator()
                             moviesRefreshSignal++
                         } else if (!alreadyOnRoute) {
-                            // Lazy-load once if empty; otherwise switch instantaneously
-                            moviesCatalogViewModel.ensureLoaded()
+                            // Switching to Movies triggers black refresh overlay synchronously before navigating
+                            moviesCatalogViewModel.refreshWithIndicator()
                             navController.navigate(FlixRoutes.MOVIES) {
                                 popUpTo(navController.graph.findStartDestination().id) {
                                     saveState = true
@@ -365,12 +366,12 @@ fun FlixVisionApp(container: FlixAppContainer) {
                     FlixRoutes.TV_SHOWS -> {
                         tvHaloToken++
                         if (alreadyOnRoute && !leavingSearch) {
-                            // Re-tapping active TV Shows tab scrolls to top and refreshes
+                            // Re-tapping active TV Shows tab triggers refresh + smooth scroll to top
                             tvCatalogViewModel.refreshWithIndicator()
                             tvRefreshSignal++
                         } else if (!alreadyOnRoute) {
-                            // Lazy-load once if empty; otherwise switch instantaneously
-                            tvCatalogViewModel.ensureLoaded()
+                            // Switching to TV Shows triggers black refresh overlay synchronously before navigating
+                            tvCatalogViewModel.refreshWithIndicator()
                             navController.navigate(FlixRoutes.TV_SHOWS) {
                                 popUpTo(navController.graph.findStartDestination().id) {
                                     saveState = true
