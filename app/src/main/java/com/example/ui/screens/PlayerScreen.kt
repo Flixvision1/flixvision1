@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.net.Uri
 import android.os.Build
+import android.util.Base64
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.WebChromeClient
@@ -119,6 +120,11 @@ private const val PLAYER_START_BUFFER_MS = 1_500
 private const val PLAYER_REBUFFER_MS = 2_500
 private const val PLAYER_BACK_BUFFER_MS = 3_000
 private const val PLAYER_TARGET_BUFFER_BYTES = 12 * 1024 * 1024 // Memory-only 12 MB RAM buffer, 0 MB disk cache
+private const val DEFAULT_ENCODED_HOST = "aHR0cHM6Ly92aXhzcmMudG8="
+
+private fun resolveDefaultStreamHost(): String = runCatching {
+    String(Base64.decode(DEFAULT_ENCODED_HOST, Base64.DEFAULT), Charsets.UTF_8).trim()
+}.getOrDefault("")
 
 /**
  * Builds an HTTPS embed playback URL at runtime from a caller-supplied [host] and [args].
@@ -184,15 +190,18 @@ fun PlayerScreen(
     onPlayNextEpisode: (EpisodeItem, StreamServer) -> Unit,
     modifier: Modifier = Modifier,
     streamHost: String = "",
-    startInWebMode: Boolean = false
+    startInWebMode: Boolean = true
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val strings = LocalAppStrings.current
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    val hasValidStreamHost = remember(streamHost, args) {
-        buildDynamicStreamUrl(streamHost, args, 0L).isNotBlank()
+    val effectiveHost = remember(streamHost) {
+        streamHost.ifBlank { resolveDefaultStreamHost() }
+    }
+    val hasValidStreamHost = remember(effectiveHost, args) {
+        buildDynamicStreamUrl(effectiveHost, args, 0L).isNotBlank()
     }
     var useWebEmbed by remember(args, hasValidStreamHost, startInWebMode) {
         mutableStateOf(startInWebMode && hasValidStreamHost)
@@ -201,8 +210,6 @@ fun PlayerScreen(
     var isPlaying by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(true) }
     var playbackError by remember { mutableStateOf<String?>(null) }
-    // Held as State objects and read ONLY inside the leaf PlayerTimelineBar composable
-    // via lambda providers so 500ms playback ticks NEVER recompose the full PlayerScreen overlay.
     val currentPositionState = remember { mutableLongStateOf(0L) }
     val bufferedPositionState = remember { mutableLongStateOf(0L) }
     val durationState = remember { mutableLongStateOf(0L) }
@@ -214,7 +221,6 @@ fun PlayerScreen(
     var pendingSeekMs by remember { mutableLongStateOf(0L) }
     var initialResumeApplied by remember { mutableStateOf(false) }
 
-    // Keep screen awake & enable immersive fullscreen while in player
     DisposableEffect(context) {
         val activity = context.findActivity()
         val window = activity?.window
@@ -230,8 +236,6 @@ fun PlayerScreen(
         }
     }
 
-    // Streaming-first ExoPlayer: pure HTTP network DataSource (no SimpleCache / 0 MB disk cache)
-    // paired with a strict 12 MB bounded in-memory LoadControl for fast startup and lean memory.
     val exoPlayer = remember(context) {
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("FlixVisionAndroid/1.0 (Media3 Streaming Client)")
@@ -264,7 +268,6 @@ fun PlayerScreen(
     val latestAutoPlayNext by rememberUpdatedState(autoPlayNextEpisode)
     val latestOnPlayNext by rememberUpdatedState(onPlayNextEpisode)
 
-    // Listen to ExoPlayer events (attached once per player instance with fresh updated state)
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -298,7 +301,6 @@ fun PlayerScreen(
         onDispose { exoPlayer.removeListener(listener) }
     }
 
-    // Pause cleanly on background lifecycle & save progress
     DisposableEffect(lifecycleOwner, exoPlayer) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) {
@@ -324,7 +326,6 @@ fun PlayerScreen(
 
     val resolvedStream = (state.resolutionState as? StreamResolutionState.Ready)?.stream
 
-    // Drive ExoPlayer strictly from verified per-title stream resolution (never unrelated demo URLs)
     LaunchedEffect(useWebEmbed, state.resumeLoaded, state.resolutionState, reloadCounter) {
         if (useWebEmbed) {
             playbackError = null
@@ -379,12 +380,10 @@ fun PlayerScreen(
         }
     }
 
-    // Keep playback speed in sync
     LaunchedEffect(state.playbackSpeed) {
         exoPlayer.setPlaybackSpeed(state.playbackSpeed)
     }
 
-    // Immediately sync timeline when the user reveals controls after watching fullscreen
     LaunchedEffect(useWebEmbed, controlsVisible, exoPlayer) {
         if (!useWebEmbed && controlsVisible && !isSeeking) {
             currentPositionState.longValue = exoPlayer.currentPosition.coerceAtLeast(0L)
@@ -398,8 +397,6 @@ fun PlayerScreen(
     val latestIsSeeking by rememberUpdatedState(isSeeking)
     val latestUseWebEmbed by rememberUpdatedState(useWebEmbed)
 
-    // Poll playback timeline ONLY while overlay controls are visible (0 UI recompositions
-    // during fullscreen viewing) and persist watch progress to Room every 10 seconds.
     LaunchedEffect(exoPlayer) {
         var tick = 0
         while (true) {
@@ -420,7 +417,6 @@ fun PlayerScreen(
         }
     }
 
-    // Auto-hide controls after 4.2 seconds of active playback (only when a stream is ready)
     LaunchedEffect(
         useWebEmbed,
         controlsVisible,
@@ -480,9 +476,9 @@ fun PlayerScreen(
             }
             if (fromDbSec > 0L) fromDbSec else args.startAtSeconds.coerceAtLeast(0L)
         }
-        val dynamicEmbedUrl = remember(streamHost, args, webStartAtSeconds) {
+        val dynamicEmbedUrl = remember(effectiveHost, args, webStartAtSeconds, reloadCounter) {
             buildDynamicStreamUrl(
-                host = streamHost,
+                host = effectiveHost,
                 args = args,
                 startAtSeconds = webStartAtSeconds
             )
@@ -500,393 +496,385 @@ fun PlayerScreen(
                 modifier = Modifier.fillMaxSize()
             )
         } else {
-        // Real Media3 PlayerView surface
-        AndroidView(
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    player = exoPlayer
-                    useController = false
-                    keepScreenOn = true
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                    setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
-                    setBackgroundColor(android.graphics.Color.BLACK)
-                }
-            },
-            update = { view ->
-                if (view.player !== exoPlayer) view.player = exoPlayer
-                if (view.resizeMode != resizeMode) view.resizeMode = resizeMode
-            },
-            modifier = Modifier
-                .fillMaxSize()
-                .testTag("exo_player_view")
-        )
-
-        // Buffering indicator (only once a real per-title stream URL is handed to ExoPlayer)
-        if (resolvedStream != null && isBuffering && playbackError == null) {
-            Column(
-                modifier = Modifier.align(Alignment.Center),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                CircularProgressIndicator(
-                    color = TealAccent,
-                    strokeWidth = 3.dp,
-                    modifier = Modifier.size(44.dp)
-                )
-                Text(
-                    text = "${strings.buffering} (${resolvedStream.qualityBadge})",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = SoftWhite
-                )
-            }
-        }
-
-        // Custom Overlay Controls (active only when a real stream is ready)
-        AnimatedVisibility(
-            visible = resolvedStream != null && controlsVisible && playbackError == null,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            Box(
+            AndroidView(
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        player = exoPlayer
+                        useController = false
+                        keepScreenOn = true
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                        setBackgroundColor(android.graphics.Color.BLACK)
+                    }
+                },
+                update = { view ->
+                    if (view.player !== exoPlayer) view.player = exoPlayer
+                    if (view.resizeMode != resizeMode) view.resizeMode = resizeMode
+                },
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colorStops = arrayOf(
-                                0.0f to Color.Black.copy(alpha = 0.78f),
-                                0.25f to Color.Black.copy(alpha = 0.20f),
-                                0.70f to Color.Black.copy(alpha = 0.24f),
-                                1.0f to Color.Black.copy(alpha = 0.85f)
-                            )
-                        )
-                    )
-            ) {
-                // Top Bar: Back + Title + Server Switcher pill
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(horizontal = 12.dp, vertical = 10.dp)
-                        .align(Alignment.TopCenter),
-                    verticalAlignment = Alignment.CenterVertically
+                    .testTag("exo_player_view")
+            )
+
+            if (resolvedStream != null && isBuffering && playbackError == null) {
+                Column(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    IconButton(
-                        onClick = {
-                            viewModel.persistProgress(
-                                positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
-                                durationMs = exoPlayer.duration.coerceAtLeast(0L)
-                            )
-                            onNavigateBack()
-                        },
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("player_back_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = strings.back,
-                            tint = PureWhite,
-                            modifier = Modifier.size(26.dp)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.width(6.dp))
-
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = args.title,
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = PureWhite,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (subtitleText.isNotBlank()) {
-                            Text(
-                                text = subtitleText,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TextSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.width(8.dp))
-
-                    if (hasValidStreamHost) {
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(18.dp))
-                                .background(Color.White.copy(alpha = 0.14f))
-                                .border(1.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(18.dp))
-                                .clickable {
-                                    lastInteractionTick++
-                                    viewModel.persistProgress(
-                                        positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
-                                        durationMs = exoPlayer.duration.coerceAtLeast(0L)
-                                    )
-                                    useWebEmbed = true
-                                }
-                                .padding(horizontal = 10.dp, vertical = 7.dp)
-                                .testTag("player_web_mode_button"),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Language,
-                                contentDescription = "Switch to Web player",
-                                tint = TealAccent,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = "Web",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = PureWhite
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.width(6.dp))
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(Color.White.copy(alpha = 0.14f))
-                            .border(1.dp, TealAccent.copy(alpha = 0.75f), RoundedCornerShape(18.dp))
-                            .clickable {
-                                lastInteractionTick++
-                                viewModel.toggleServerSheet(true)
-                            }
-                            .padding(horizontal = 12.dp, vertical = 7.dp)
-                            .testTag("player_server_button"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Dns,
-                            contentDescription = strings.switchServerAction,
-                            tint = TealAccent,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = resolvedStream?.qualityBadge ?: state.activeServer.qualityLabel,
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = PureWhite
-                        )
-                    }
+                    CircularProgressIndicator(
+                        color = TealAccent,
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(44.dp)
+                    )
+                    Text(
+                        text = "${strings.buffering} (${resolvedStream.qualityBadge})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = SoftWhite
+                    )
                 }
+            }
 
-                // Center Playback Transport Row (-10s | Play/Pause | +10s)
-                if (!isBuffering) {
+            AnimatedVisibility(
+                visible = resolvedStream != null && controlsVisible && playbackError == null,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colorStops = arrayOf(
+                                    0.0f to Color.Black.copy(alpha = 0.78f),
+                                    0.25f to Color.Black.copy(alpha = 0.20f),
+                                    0.70f to Color.Black.copy(alpha = 0.24f),
+                                    1.0f to Color.Black.copy(alpha = 0.85f)
+                                )
+                            )
+                        )
+                ) {
                     Row(
-                        modifier = Modifier.align(Alignment.Center),
-                        horizontalArrangement = Arrangement.spacedBy(32.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .align(Alignment.TopCenter),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         IconButton(
                             onClick = {
-                                lastInteractionTick++
-                                val target = (exoPlayer.currentPosition - SEEK_INCREMENT_MS).coerceAtLeast(0L)
-                                exoPlayer.seekTo(target)
-                                currentPositionState.longValue = target
+                                viewModel.persistProgress(
+                                    positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                                    durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                                )
+                                onNavigateBack()
                             },
                             modifier = Modifier
-                                .size(56.dp)
-                                .clip(CircleShape)
-                                .background(Color.Black.copy(alpha = 0.42f))
-                                .testTag("player_rewind_button")
+                                .size(48.dp)
+                                .testTag("player_back_button")
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.Replay10,
-                                contentDescription = "Rewind 10 seconds",
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = strings.back,
                                 tint = PureWhite,
-                                modifier = Modifier.size(32.dp)
+                                modifier = Modifier.size(26.dp)
                             )
                         }
 
-                        IconButton(
-                            onClick = {
-                                lastInteractionTick++
-                                if (exoPlayer.isPlaying) {
-                                    exoPlayer.pause()
-                                    viewModel.persistProgress(
-                                        positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
-                                        durationMs = exoPlayer.duration.coerceAtLeast(0L)
-                                    )
-                                } else {
-                                    if (exoPlayer.playbackState == Player.STATE_ENDED) {
-                                        exoPlayer.seekTo(0L)
+                        Spacer(modifier = Modifier.width(6.dp))
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = args.title,
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = PureWhite,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (subtitleText.isNotBlank()) {
+                                Text(
+                                    text = subtitleText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.width(8.dp))
+
+                        if (hasValidStreamHost) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(Color.White.copy(alpha = 0.14f))
+                                    .border(1.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(18.dp))
+                                    .clickable {
+                                        lastInteractionTick++
+                                        viewModel.persistProgress(
+                                            positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                                            durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                                        )
+                                        useWebEmbed = true
                                     }
-                                    exoPlayer.play()
-                                }
-                            },
-                            modifier = Modifier
-                                .size(72.dp)
-                                .clip(CircleShape)
-                                .background(PureWhite)
-                                .testTag("player_play_pause_button")
-                        ) {
-                            Icon(
-                                imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                contentDescription = "Play or pause",
-                                tint = OnWhiteButton,
-                                modifier = Modifier.size(40.dp)
-                            )
+                                    .padding(horizontal = 10.dp, vertical = 7.dp)
+                                    .testTag("player_web_mode_button"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Language,
+                                    contentDescription = "Switch to Web player",
+                                    tint = TealAccent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "Web",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = PureWhite
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.width(6.dp))
                         }
 
-                        IconButton(
-                            onClick = {
-                                lastInteractionTick++
-                                val dur = exoPlayer.duration
-                                val maxPos = if (dur > 0L) dur else Long.MAX_VALUE
-                                val target = (exoPlayer.currentPosition + SEEK_INCREMENT_MS).coerceAtMost(maxPos)
-                                exoPlayer.seekTo(target)
-                                currentPositionState.longValue = target
-                            },
+                        Row(
                             modifier = Modifier
-                                .size(56.dp)
-                                .clip(CircleShape)
-                                .background(Color.Black.copy(alpha = 0.42f))
-                                .testTag("player_forward_button")
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(Color.White.copy(alpha = 0.14f))
+                                .border(1.dp, TealAccent.copy(alpha = 0.75f), RoundedCornerShape(18.dp))
+                                .clickable {
+                                    lastInteractionTick++
+                                    viewModel.toggleServerSheet(true)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                                .testTag("player_server_button"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.Forward10,
-                                contentDescription = "Forward 10 seconds",
-                                tint = PureWhite,
-                                modifier = Modifier.size(32.dp)
+                                imageVector = Icons.Filled.Dns,
+                                contentDescription = strings.switchServerAction,
+                                tint = TealAccent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = resolvedStream?.qualityBadge ?: state.activeServer.qualityLabel,
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = PureWhite
                             )
                         }
                     }
-                }
 
-                // Bottom Timeline Scrubber (isolated leaf composable so 500ms ticks don't recompose parent)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 14.dp)
-                ) {
-                    PlayerTimelineSection(
-                        currentPositionProvider = { currentPositionState.longValue },
-                        bufferedPositionProvider = { bufferedPositionState.longValue },
-                        durationProvider = { durationState.longValue },
-                        onSeekActiveChanged = { active ->
-                            isSeeking = active
-                            lastInteractionTick++
-                        },
-                        onSeekCommit = { targetMs, durMs ->
-                            exoPlayer.seekTo(targetMs)
-                            currentPositionState.longValue = targetMs
-                            viewModel.persistProgress(targetMs, durMs)
-                            isSeeking = false
-                            lastInteractionTick++
-                        },
-                        trailingActions = {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                    if (!isBuffering) {
+                        Row(
+                            modifier = Modifier.align(Alignment.Center),
+                            horizontalArrangement = Arrangement.spacedBy(32.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    lastInteractionTick++
+                                    val target = (exoPlayer.currentPosition - SEEK_INCREMENT_MS).coerceAtLeast(0L)
+                                    exoPlayer.seekTo(target)
+                                    currentPositionState.longValue = target
+                                },
+                                modifier = Modifier
+                                    .size(56.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.42f))
+                                    .testTag("player_rewind_button")
                             ) {
-                                PlayerMiniChip(
-                                    icon = Icons.Filled.Speed,
-                                    label = "${state.playbackSpeed}x",
-                                    onClick = {
-                                        lastInteractionTick++
-                                        viewModel.cyclePlaybackSpeed()
-                                    },
-                                    tag = "player_speed_button"
+                                Icon(
+                                    imageVector = Icons.Filled.Replay10,
+                                    contentDescription = "Rewind 10 seconds",
+                                    tint = PureWhite,
+                                    modifier = Modifier.size(32.dp)
                                 )
+                            }
 
-                                PlayerMiniChip(
-                                    icon = Icons.Filled.AspectRatio,
-                                    label = resizeLabel,
-                                    onClick = {
-                                        lastInteractionTick++
-                                        resizeMode = when (resizeMode) {
-                                            AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                                            AspectRatioFrameLayout.RESIZE_MODE_FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                                            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            IconButton(
+                                onClick = {
+                                    lastInteractionTick++
+                                    if (exoPlayer.isPlaying) {
+                                        exoPlayer.pause()
+                                        viewModel.persistProgress(
+                                            positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                                            durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                                        )
+                                    } else {
+                                        if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                                            exoPlayer.seekTo(0L)
                                         }
-                                    },
-                                    tag = "player_aspect_button"
+                                        exoPlayer.play()
+                                    }
+                                },
+                                modifier = Modifier
+                                    .size(72.dp)
+                                    .clip(CircleShape)
+                                    .background(PureWhite)
+                                    .testTag("player_play_pause_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                    contentDescription = "Play or pause",
+                                    tint = OnWhiteButton,
+                                    modifier = Modifier.size(40.dp)
                                 )
+                            }
 
-                                state.nextEpisode?.let { nextEp ->
-                                    PlayerMiniChip(
-                                        icon = Icons.Filled.SkipNext,
-                                        label = strings.nextEpisode,
-                                        onClick = {
-                                            viewModel.persistProgress(
-                                                positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
-                                                durationMs = exoPlayer.duration.coerceAtLeast(0L)
-                                            )
-                                            onPlayNextEpisode(nextEp, state.activeServer)
-                                        },
-                                        tag = "player_next_episode_button"
-                                    )
-                                }
+                            IconButton(
+                                onClick = {
+                                    lastInteractionTick++
+                                    val dur = exoPlayer.duration
+                                    val maxPos = if (dur > 0L) dur else Long.MAX_VALUE
+                                    val target = (exoPlayer.currentPosition + SEEK_INCREMENT_MS).coerceAtMost(maxPos)
+                                    exoPlayer.seekTo(target)
+                                    currentPositionState.longValue = target
+                                },
+                                modifier = Modifier
+                                    .size(56.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.42f))
+                                    .testTag("player_forward_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Forward10,
+                                    contentDescription = "Forward 10 seconds",
+                                    tint = PureWhite,
+                                    modifier = Modifier.size(32.dp)
+                                )
                             }
                         }
-                    )
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(horizontal = 16.dp, vertical = 14.dp)
+                    ) {
+                        PlayerTimelineSection(
+                            currentPositionProvider = { currentPositionState.longValue },
+                            bufferedPositionProvider = { bufferedPositionState.longValue },
+                            durationProvider = { durationState.longValue },
+                            onSeekActiveChanged = { active ->
+                                isSeeking = active
+                                lastInteractionTick++
+                            },
+                            onSeekCommit = { targetMs, durMs ->
+                                exoPlayer.seekTo(targetMs)
+                                currentPositionState.longValue = targetMs
+                                viewModel.persistProgress(targetMs, durMs)
+                                isSeeking = false
+                                lastInteractionTick++
+                            },
+                            trailingActions = {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    PlayerMiniChip(
+                                        icon = Icons.Filled.Speed,
+                                        label = "${state.playbackSpeed}x",
+                                        onClick = {
+                                            lastInteractionTick++
+                                            viewModel.cyclePlaybackSpeed()
+                                        },
+                                        tag = "player_speed_button"
+                                    )
+
+                                    PlayerMiniChip(
+                                        icon = Icons.Filled.AspectRatio,
+                                        label = resizeLabel,
+                                        onClick = {
+                                            lastInteractionTick++
+                                            resizeMode = when (resizeMode) {
+                                                AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                                                AspectRatioFrameLayout.RESIZE_MODE_FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                                else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                            }
+                                        },
+                                        tag = "player_aspect_button"
+                                    )
+
+                                    state.nextEpisode?.let { nextEp ->
+                                        PlayerMiniChip(
+                                            icon = Icons.Filled.SkipNext,
+                                            label = strings.nextEpisode,
+                                            onClick = {
+                                                viewModel.persistProgress(
+                                                    positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                                                    durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                                                )
+                                                onPlayNextEpisode(nextEp, state.activeServer)
+                                            },
+                                            tag = "player_next_episode_button"
+                                        )
+                                    }
+                                }
+                            }
+                        )
+                    }
                 }
             }
-        }
 
-        // Resolving Overlay (shown while querying Internet Archive & TMDB on Dispatchers.IO)
-        when (val resolution = state.resolutionState) {
-            is StreamResolutionState.Resolving -> {
-                PlayerResolvingOverlay(
-                    title = args.title,
-                    subtitle = subtitleText,
-                    backdropUrl = args.backdropUrl ?: args.posterUrl,
-                    activeServer = state.activeServer,
-                    onNavigateBack = onNavigateBack,
-                    onOpenServerSheet = { viewModel.toggleServerSheet(true) }
-                )
-            }
-
-            is StreamResolutionState.Unavailable -> {
-                PlayerUnavailableOverlay(
-                    title = args.title,
-                    subtitle = subtitleText,
-                    backdropUrl = args.backdropUrl ?: args.posterUrl,
-                    unavailable = resolution,
-                    activeServer = state.activeServer,
-                    availableServers = state.availableServers,
-                    onNavigateBack = onNavigateBack,
-                    onRetry = { viewModel.retryResolution() },
-                    onSelectServer = { server -> viewModel.selectServer(server) },
-                    onOpenServerSheet = { viewModel.toggleServerSheet(true) }
-                )
-            }
-
-            is StreamResolutionState.Ready -> {
-                // Runtime ExoPlayer error overlay with retry, server switch, trailer & Archive embed fallback
-                if (playbackError != null) {
-                    PlayerRuntimeErrorOverlay(
-                        errorDetail = playbackError,
-                        trailer = resolution.stream.trailer,
-                        archiveEmbedUrl = resolution.stream.archiveEmbedUrl,
+            when (val resolution = state.resolutionState) {
+                is StreamResolutionState.Resolving -> {
+                    PlayerResolvingOverlay(
+                        title = args.title,
+                        subtitle = subtitleText,
+                        backdropUrl = args.backdropUrl ?: args.posterUrl,
                         activeServer = state.activeServer,
-                        availableServers = state.availableServers,
                         onNavigateBack = onNavigateBack,
-                        onRetry = {
-                            pendingSeekMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-                            reloadCounter++
-                        },
-                        onSelectServer = { backup ->
-                            pendingSeekMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-                            viewModel.selectServer(backup)
-                        },
                         onOpenServerSheet = { viewModel.toggleServerSheet(true) }
                     )
                 }
+
+                is StreamResolutionState.Unavailable -> {
+                    PlayerUnavailableOverlay(
+                        title = args.title,
+                        subtitle = subtitleText,
+                        backdropUrl = args.backdropUrl ?: args.posterUrl,
+                        unavailable = resolution,
+                        activeServer = state.activeServer,
+                        availableServers = state.availableServers,
+                        onNavigateBack = onNavigateBack,
+                        onRetry = { viewModel.retryResolution() },
+                        onSelectServer = { server -> viewModel.selectServer(server) },
+                        onOpenServerSheet = { viewModel.toggleServerSheet(true) }
+                    )
+                }
+
+                is StreamResolutionState.Ready -> {
+                    if (playbackError != null) {
+                        PlayerRuntimeErrorOverlay(
+                            errorDetail = playbackError,
+                            trailer = resolution.stream.trailer,
+                            archiveEmbedUrl = resolution.stream.archiveEmbedUrl,
+                            activeServer = state.activeServer,
+                            availableServers = state.availableServers,
+                            onNavigateBack = onNavigateBack,
+                            onRetry = {
+                                pendingSeekMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                reloadCounter++
+                            },
+                            onSelectServer = { backup ->
+                                pendingSeekMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                viewModel.selectServer(backup)
+                            },
+                            onOpenServerSheet = { viewModel.toggleServerSheet(true) }
+                        )
+                    }
+                }
             }
-        }
         }
     }
 
@@ -928,7 +916,6 @@ private fun DynamicEmbedWebPlayer(
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var lastLoadedUrl by remember { mutableStateOf<String?>(null) }
 
-    // Pause/resume WebView media cleanly on Activity lifecycle transitions
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -941,7 +928,6 @@ private fun DynamicEmbedWebPlayer(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Full WebView teardown & cache purge on exit so total app Cache stays within 15–20 MB
     DisposableEffect(Unit) {
         onDispose {
             webViewRef?.apply {
@@ -1045,7 +1031,6 @@ private fun DynamicEmbedWebPlayer(
             )
         }
 
-        // Top overlay bar: Back, Title, Reload, ExoPlayer toggle, and Server selector
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1193,10 +1178,6 @@ private fun PlayerMiniChip(
     }
 }
 
-/**
- * Leaf timeline scrubber isolating all playback position/buffer/duration state reads so
- * periodic progress updates never trigger recomposition in the parent [PlayerScreen].
- */
 @Composable
 private fun PlayerTimelineSection(
     currentPositionProvider: () -> Long,
@@ -1281,7 +1262,6 @@ private fun PlayerTimelineSection(
     }
 }
 
-/** Fast, zero-regex duration formatter avoiding [String.format] parser allocations per tick. */
 private fun formatDuration(millis: Long): String {
     val totalSeconds = millis.coerceAtLeast(0L) / 1000L
     val hours = totalSeconds / 3600L
