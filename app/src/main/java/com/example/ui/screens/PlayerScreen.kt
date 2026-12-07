@@ -220,17 +220,22 @@ fun PlayerScreen(
     var pendingSeekMs by remember { mutableLongStateOf(0L) }
     var initialResumeApplied by remember { mutableStateOf(false) }
 
-    // Automatically switch to Landscape when playing on ExoPlayer, and restore when leaving Exo
-    val shouldAutoLandscapeExo = !useWebEmbed && (isPlaying || isBuffering || state.resolutionState is StreamResolutionState.Ready)
-    DisposableEffect(context, shouldAutoLandscapeExo) {
+    // Force locked Landscape when in ExoPlayer mode (even if device Lock Orientation is ON
+    // or the user tilts the phone vertical), and restore normal orientation when leaving Exo mode.
+    val isExoMode = !useWebEmbed
+    DisposableEffect(context, isExoMode) {
         val activity = context.findActivity()
-        val previousOrientation = activity?.requestedOrientation
-        if (shouldAutoLandscapeExo && activity != null) {
-            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        val originalOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        if (activity != null) {
+            if (isExoMode) {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            } else {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
         }
         onDispose {
-            if (shouldAutoLandscapeExo && activity != null) {
-                activity.requestedOrientation = previousOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            if (activity != null) {
+                activity.requestedOrientation = originalOrientation
             }
         }
     }
