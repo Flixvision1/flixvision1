@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Build
 import android.util.Base64
@@ -40,7 +41,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AspectRatio
-import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Pause
@@ -104,7 +104,6 @@ import com.example.model.StreamServer
 import com.example.ui.components.PlayerResolvingOverlay
 import com.example.ui.components.PlayerRuntimeErrorOverlay
 import com.example.ui.components.PlayerUnavailableOverlay
-import com.example.ui.components.ServerSelectorBottomSheet
 import com.example.ui.theme.OnWhiteButton
 import com.example.ui.theme.PureWhite
 import com.example.ui.theme.SoftWhite
@@ -220,6 +219,21 @@ fun PlayerScreen(
     var reloadCounter by remember { mutableIntStateOf(0) }
     var pendingSeekMs by remember { mutableLongStateOf(0L) }
     var initialResumeApplied by remember { mutableStateOf(false) }
+
+    // Automatically switch to Landscape when playing on ExoPlayer, and restore when leaving Exo
+    val shouldAutoLandscapeExo = !useWebEmbed && (isPlaying || isBuffering || state.resolutionState is StreamResolutionState.Ready)
+    DisposableEffect(context, shouldAutoLandscapeExo) {
+        val activity = context.findActivity()
+        val previousOrientation = activity?.requestedOrientation
+        if (shouldAutoLandscapeExo && activity != null) {
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+        onDispose {
+            if (shouldAutoLandscapeExo && activity != null) {
+                activity.requestedOrientation = previousOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+        }
+    }
 
     DisposableEffect(context) {
         val activity = context.findActivity()
@@ -424,7 +438,6 @@ fun PlayerScreen(
         isSeeking,
         playbackError,
         state.resolutionState,
-        state.showServerSheet,
         lastInteractionTick
     ) {
         if (!useWebEmbed &&
@@ -432,8 +445,7 @@ fun PlayerScreen(
             isPlaying &&
             !isSeeking &&
             playbackError == null &&
-            state.resolutionState is StreamResolutionState.Ready &&
-            !state.showServerSheet
+            state.resolutionState is StreamResolutionState.Ready
         ) {
             delay(4_200L)
             controlsVisible = false
@@ -492,7 +504,6 @@ fun PlayerScreen(
                 subtitle = subtitleText,
                 onNavigateBack = onNavigateBack,
                 onSwitchToExoPlayer = { useWebEmbed = false },
-                onOpenServerSheet = { viewModel.toggleServerSheet(true) },
                 modifier = Modifier.fillMaxSize()
             )
         } else {
@@ -640,35 +651,6 @@ fun PlayerScreen(
                                     color = PureWhite
                                 )
                             }
-
-                            Spacer(modifier = Modifier.width(6.dp))
-                        }
-
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(18.dp))
-                                .background(Color.White.copy(alpha = 0.14f))
-                                .border(1.dp, TealAccent.copy(alpha = 0.75f), RoundedCornerShape(18.dp))
-                                .clickable {
-                                    lastInteractionTick++
-                                    viewModel.toggleServerSheet(true)
-                                }
-                                .padding(horizontal = 12.dp, vertical = 7.dp)
-                                .testTag("player_server_button"),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Dns,
-                                contentDescription = strings.switchServerAction,
-                                tint = TealAccent,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = resolvedStream?.qualityBadge ?: state.activeServer.qualityLabel,
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = PureWhite
-                            )
                         }
                     }
 
@@ -834,7 +816,7 @@ fun PlayerScreen(
                         backdropUrl = args.backdropUrl ?: args.posterUrl,
                         activeServer = state.activeServer,
                         onNavigateBack = onNavigateBack,
-                        onOpenServerSheet = { viewModel.toggleServerSheet(true) }
+                        onOpenServerSheet = {}
                     )
                 }
 
@@ -849,7 +831,7 @@ fun PlayerScreen(
                         onNavigateBack = onNavigateBack,
                         onRetry = { viewModel.retryResolution() },
                         onSelectServer = { server -> viewModel.selectServer(server) },
-                        onOpenServerSheet = { viewModel.toggleServerSheet(true) }
+                        onOpenServerSheet = {}
                     )
                 }
 
@@ -870,29 +852,12 @@ fun PlayerScreen(
                                 pendingSeekMs = exoPlayer.currentPosition.coerceAtLeast(0L)
                                 viewModel.selectServer(backup)
                             },
-                            onOpenServerSheet = { viewModel.toggleServerSheet(true) }
+                            onOpenServerSheet = {}
                         )
                     }
                 }
             }
         }
-    }
-
-    if (state.showServerSheet) {
-        ServerSelectorBottomSheet(
-            servers = state.availableServers,
-            selectedServer = state.activeServer,
-            onSelectServer = { server ->
-                useWebEmbed = false
-                if (server.id != state.activeServer.id) {
-                    pendingSeekMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-                    viewModel.selectServer(server)
-                } else {
-                    viewModel.toggleServerSheet(false)
-                }
-            },
-            onDismiss = { viewModel.toggleServerSheet(false) }
-        )
     }
 }
 
@@ -905,7 +870,6 @@ private fun DynamicEmbedWebPlayer(
     subtitle: String,
     onNavigateBack: () -> Unit,
     onSwitchToExoPlayer: () -> Unit,
-    onOpenServerSheet: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val strings = LocalAppStrings.current
@@ -1114,32 +1078,6 @@ private fun DynamicEmbedWebPlayer(
                 Text(
                     text = "Exo",
                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = PureWhite
-                )
-            }
-
-            Spacer(modifier = Modifier.width(6.dp))
-
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(Color.White.copy(alpha = 0.14f))
-                    .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(18.dp))
-                    .clickable(onClick = onOpenServerSheet)
-                    .padding(horizontal = 10.dp, vertical = 7.dp)
-                    .testTag("player_web_server_button"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Dns,
-                    contentDescription = strings.switchServerAction,
-                    tint = TealAccent,
-                    modifier = Modifier.size(16.dp)
-                )
-                Text(
-                    text = strings.switchServerAction,
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = PureWhite
                 )
             }
