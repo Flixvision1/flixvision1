@@ -67,7 +67,7 @@ fun HomeScreen(
     }
 
     // Consume refresh signal once (tracked inside HomeViewModel so Back never re-refreshes).
-    // Stops any active fling and snaps silently to (0, 0) behind the pure black overlay.
+    // Triggers refresh if not already active and smoothly scrolls back to top.
     LaunchedEffect(refreshSignal) {
         if (viewModel.consumeRefreshSignal(refreshSignal)) {
             pendingTopReset = true
@@ -75,7 +75,7 @@ fun HomeScreen(
                 viewModel.loadFeed(isRefresh = true, showCenteredRing = true)
             }
             if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
-                listState.scrollToItem(0, 0)
+                listState.animateScrollToItem(0, 0)
             }
         }
     }
