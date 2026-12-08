@@ -19,6 +19,7 @@ import com.example.model.DetailUiState
 import com.example.model.FavoriteSortOption
 import com.example.model.GenreItem
 import com.example.model.HomeUiState
+import com.example.model.MediaItem
 import com.example.model.MediaType
 import com.example.model.MovieCatalogFilter
 import com.example.model.PersonUiState
@@ -166,18 +167,21 @@ class HomeViewModel(private val repository: MovieRepository) : ViewModel() {
 
     init {
         viewModelScope.launch {
-            repository.preferencesFlow.collect { prefs ->
-                cachedLanguage = prefs.language
-            }
+            repository.preferencesFlow
+                .map { it.language }
+                .distinctUntilChanged()
+                .collect { lang ->
+                    cachedLanguage = lang
+                }
         }
         observeLocalLists()
         loadFeed(isRefresh = false, showCenteredRing = true)
     }
 
     private data class HomeLocalLists(
-        val recent: List<com.example.model.MediaItem>,
-        val favMovies: List<com.example.model.MediaItem>,
-        val favTv: List<com.example.model.MediaItem>,
+        val recent: List<MediaItem>,
+        val favMovies: List<MediaItem>,
+        val favTv: List<MediaItem>,
         val favKeys: Set<String>
     )
 
@@ -187,8 +191,8 @@ class HomeViewModel(private val repository: MovieRepository) : ViewModel() {
                 repository.recentlyWatchedFlow,
                 repository.favoriteEntitiesFlow
             ) { recent, favorites ->
-                val favMovies = ArrayList<com.example.model.MediaItem>()
-                val favTv = ArrayList<com.example.model.MediaItem>()
+                val favMovies = ArrayList<MediaItem>()
+                val favTv = ArrayList<MediaItem>()
                 val favKeys = HashSet<String>(favorites.size)
                 favorites.forEach { entity ->
                     favKeys.add(entity.uniqueKey)
@@ -304,13 +308,12 @@ class CatalogViewModel(
 
     init {
         viewModelScope.launch {
-            repository.favoriteKeysFlow.collect { keys ->
+            repository.favoriteKeysFlow.distinctUntilChanged().collect { keys ->
                 _uiState.update { it.copy(favoriteKeys = keys) }
             }
         }
     }
 
-    /** Loads initial page lazily if screen opens directly via state restore without a tab tap. */
     fun ensureLoaded() {
         val current = _uiState.value
         if (current.items.isEmpty() && !current.isRefreshing && !current.isLoadingInitial && fetchJob?.isActive != true) {
@@ -333,6 +336,8 @@ class CatalogViewModel(
     fun loadInitial() {
         fetchJob?.cancel()
         val startedAtMs = SystemClock.elapsedRealtime()
+        val activeMovieFilter = _uiState.value.movieFilter
+        val activeTvFilter = _uiState.value.tvFilter
         _uiState.update {
             it.copy(
                 items = emptyList(),
@@ -346,7 +351,9 @@ class CatalogViewModel(
         }
         fetchJob = viewModelScope.launch {
             try {
-                val pageResult = withContext(Dispatchers.IO) { fetchPage(1) }
+                val pageResult = withContext(Dispatchers.IO) {
+                    fetchPageForFilter(1, activeMovieFilter, activeTvFilter)
+                }
                 ensureMinOverlayDuration(startedAtMs)
                 _uiState.update {
                     it.copy(
@@ -376,6 +383,8 @@ class CatalogViewModel(
     fun refreshWithIndicator() {
         fetchJob?.cancel()
         val startedAtMs = SystemClock.elapsedRealtime()
+        val activeMovieFilter = _uiState.value.movieFilter
+        val activeTvFilter = _uiState.value.tvFilter
         _uiState.update {
             it.copy(
                 isLoadingInitial = true,
@@ -386,7 +395,9 @@ class CatalogViewModel(
         }
         fetchJob = viewModelScope.launch {
             try {
-                val pageResult = withContext(Dispatchers.IO) { fetchPage(1) }
+                val pageResult = withContext(Dispatchers.IO) {
+                    fetchPageForFilter(1, activeMovieFilter, activeTvFilter)
+                }
                 ensureMinOverlayDuration(startedAtMs)
                 _uiState.update {
                     it.copy(
@@ -421,10 +432,14 @@ class CatalogViewModel(
         val current = _uiState.value
         if (current.isLoadingInitial || current.isRefreshing || current.isLoadingMore || current.currentPage >= current.totalPages) return
         val nextPage = current.currentPage + 1
+        val activeMovieFilter = current.movieFilter
+        val activeTvFilter = current.tvFilter
         fetchJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingMore = true) }
             try {
-                val pageResult = fetchPage(nextPage)
+                val pageResult = withContext(Dispatchers.IO) {
+                    fetchPageForFilter(nextPage, activeMovieFilter, activeTvFilter)
+                }
                 val existing = _uiState.value.items
                 val combined = withContext(Dispatchers.Default) {
                     (existing + pageResult.items).distinctBy { it.uniqueKey }
@@ -445,9 +460,13 @@ class CatalogViewModel(
         }
     }
 
-    private suspend fun fetchPage(page: Int) = when (mediaType) {
-        MediaType.MOVIE -> repository.fetchMoviesCatalog(_uiState.value.movieFilter, page)
-        MediaType.TV -> repository.fetchTvCatalog(_uiState.value.tvFilter, page)
+    private suspend fun fetchPageForFilter(
+        page: Int,
+        movieFilter: MovieCatalogFilter,
+        tvFilter: TvCatalogFilter
+    ) = when (mediaType) {
+        MediaType.MOVIE -> repository.fetchMoviesCatalog(movieFilter, page)
+        MediaType.TV -> repository.fetchTvCatalog(tvFilter, page)
     }
 }
 
@@ -462,7 +481,7 @@ class SearchViewModel(private val repository: MovieRepository) : ViewModel() {
 
     init {
         viewModelScope.launch {
-            repository.favoriteKeysFlow.collect { keys ->
+            repository.favoriteKeysFlow.distinctUntilChanged().collect { keys ->
                 _uiState.update { it.copy(favoriteKeys = keys) }
             }
         }
@@ -501,7 +520,9 @@ class SearchViewModel(private val repository: MovieRepository) : ViewModel() {
 
     private fun loadGenres() {
         viewModelScope.launch {
-            val genres = runCatching { repository.fetchGenres() }.getOrNull()
+            val genres = runCatching {
+                withContext(Dispatchers.IO) { repository.fetchGenres() }
+            }.getOrNull()
             if (!genres.isNullOrEmpty()) {
                 genresLoadedFromApi = true
                 _uiState.update { it.copy(genres = genres) }
@@ -607,22 +628,24 @@ class SearchViewModel(private val repository: MovieRepository) : ViewModel() {
                 }
             }
             try {
-                val response = if (snapshot.query.isNotBlank()) {
-                    repository.searchMedia(
-                        query = snapshot.query,
-                        typeFilter = snapshot.typeFilter,
-                        globalSearch = snapshot.globalSearch,
-                        page = 1
-                    )
-                } else if (snapshot.selectedGenre != null) {
-                    repository.discoverByGenre(
-                        genre = snapshot.selectedGenre,
-                        typeFilter = snapshot.typeFilter,
-                        page = 1
-                    )
-                } else {
-                    return@launch
-                }
+                val response = withContext(Dispatchers.IO) {
+                    if (snapshot.query.isNotBlank()) {
+                        repository.searchMedia(
+                            query = snapshot.query,
+                            typeFilter = snapshot.typeFilter,
+                            globalSearch = snapshot.globalSearch,
+                            page = 1
+                        )
+                    } else if (snapshot.selectedGenre != null) {
+                        repository.discoverByGenre(
+                            genre = snapshot.selectedGenre,
+                            typeFilter = snapshot.typeFilter,
+                            page = 1
+                        )
+                    } else {
+                        null
+                    }
+                } ?: return@launch
                 _uiState.update {
                     it.copy(
                         results = response.items,
@@ -652,11 +675,13 @@ class SearchViewModel(private val repository: MovieRepository) : ViewModel() {
         pageJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingMore = true) }
             try {
-                val response = if (snapshot.query.isNotBlank()) {
-                    repository.searchMedia(snapshot.query, snapshot.typeFilter, snapshot.globalSearch, nextPage)
-                } else if (snapshot.selectedGenre != null) {
-                    repository.discoverByGenre(snapshot.selectedGenre, snapshot.typeFilter, nextPage)
-                } else return@launch
+                val response = withContext(Dispatchers.IO) {
+                    if (snapshot.query.isNotBlank()) {
+                        repository.searchMedia(snapshot.query, snapshot.typeFilter, snapshot.globalSearch, nextPage)
+                    } else if (snapshot.selectedGenre != null) {
+                        repository.discoverByGenre(snapshot.selectedGenre, snapshot.typeFilter, nextPage)
+                    } else null
+                } ?: return@launch
 
                 val existing = _uiState.value.results
                 val merged = withContext(Dispatchers.Default) {
@@ -700,8 +725,8 @@ class WatchlistViewModel(private val repository: MovieRepository) : ViewModel() 
             ) { entities, prefs ->
                 val sortOption = prefs.favoriteSortOption
                 val sorted = sortEntities(entities, sortOption)
-                val favMovies = ArrayList<com.example.model.MediaItem>()
-                val favTv = ArrayList<com.example.model.MediaItem>()
+                val favMovies = ArrayList<MediaItem>()
+                val favTv = ArrayList<MediaItem>()
                 sorted.forEach { entity ->
                     if (entity.mediaType == MediaType.MOVIE.apiValue) {
                         favMovies.add(entity.toMediaItem())
@@ -791,12 +816,12 @@ class DetailViewModel(
             _uiState.update { it.copy(selectedServer = DefaultStreamServers.byId(prefs.defaultServerId)) }
         }
         viewModelScope.launch {
-            repository.observeIsFavorite(mediaId, mediaType).collect { fav ->
+            repository.observeIsFavorite(mediaId, mediaType).distinctUntilChanged().collect { fav ->
                 _uiState.update { it.copy(isFavorite = fav) }
             }
         }
         viewModelScope.launch {
-            repository.favoriteKeysFlow.collect { keys ->
+            repository.favoriteKeysFlow.distinctUntilChanged().collect { keys ->
                 _uiState.update { it.copy(favoriteKeys = keys) }
             }
         }
@@ -858,7 +883,9 @@ class DetailViewModel(
         detailJob = viewModelScope.launch {
             try {
                 val lang = repository.preferencesFlow.first().language
-                val detail = repository.fetchMediaDetail(mediaId, mediaType, lang, forceRefresh = forceRefresh)
+                val detail = withContext(Dispatchers.IO) {
+                    repository.fetchMediaDetail(mediaId, mediaType, lang, forceRefresh = forceRefresh)
+                }
                 val savedSeason = _uiState.value.lastWatchedSeason
                 val initialSeason = savedSeason
                     ?.takeIf { s -> detail.seasons.any { it.seasonNumber == s } }
@@ -914,12 +941,14 @@ class DetailViewModel(
             }
             try {
                 val lang = repository.preferencesFlow.first().language
-                val season = repository.fetchSeasonDetail(
-                    tvId = mediaId,
-                    seasonNumber = seasonNumber,
-                    language = lang,
-                    forceRefresh = forceRefresh
-                )
+                val season = withContext(Dispatchers.IO) {
+                    repository.fetchSeasonDetail(
+                        tvId = mediaId,
+                        seasonNumber = seasonNumber,
+                        language = lang,
+                        forceRefresh = forceRefresh
+                    )
+                }
                 seasonCache[seasonNumber] = season
                 _uiState.update { state ->
                     if (state.selectedSeasonNumber == seasonNumber) {
@@ -970,7 +999,7 @@ class PersonViewModel(
 
     init {
         viewModelScope.launch {
-            repository.favoriteKeysFlow.collect { keys ->
+            repository.favoriteKeysFlow.distinctUntilChanged().collect { keys ->
                 _uiState.update { it.copy(favoriteKeys = keys) }
             }
         }
@@ -983,7 +1012,9 @@ class PersonViewModel(
             _uiState.update { it.copy(personState = UiState.Loading) }
             try {
                 val lang = repository.preferencesFlow.first().language
-                val person = repository.fetchPersonDetail(personId, lang, forceRefresh = forceRefresh)
+                val person = withContext(Dispatchers.IO) {
+                    repository.fetchPersonDetail(personId, lang, forceRefresh = forceRefresh)
+                }
                 _uiState.update { it.copy(personState = UiState.Success(person)) }
             } catch (ce: CancellationException) {
                 throw ce
@@ -1030,12 +1061,14 @@ class PlayerViewModel(
         }
 
         viewModelScope.launch {
-            val saved = repository.getSavedProgress(
-                mediaId = args.mediaId,
-                mediaType = args.mediaType,
-                seasonNumber = args.seasonNumber,
-                episodeNumber = args.episodeNumber
-            )
+            val saved = withContext(Dispatchers.IO) {
+                repository.getSavedProgress(
+                    mediaId = args.mediaId,
+                    mediaType = args.mediaType,
+                    seasonNumber = args.seasonNumber,
+                    episodeNumber = args.episodeNumber
+                )
+            }
             val argResumeMs = (args.startAtSeconds.coerceAtLeast(0L) * 1000L)
             val dbResumeMs = if (saved != null && saved.positionMs > 5_000L &&
                 (saved.durationMs <= 0L || saved.positionMs < saved.durationMs - 15_000L)
@@ -1070,12 +1103,14 @@ class PlayerViewModel(
         resolveJob = viewModelScope.launch {
             val lang = runCatching { repository.preferencesFlow.first().language }
                 .getOrDefault(AppLanguage.ENGLISH)
-            val result = repository.resolvePlaybackStream(
-                args = args,
-                server = server,
-                language = lang,
-                forceRefresh = forceRefresh
-            )
+            val result = withContext(Dispatchers.IO) {
+                repository.resolvePlaybackStream(
+                    args = args,
+                    server = server,
+                    language = lang,
+                    forceRefresh = forceRefresh
+                )
+            }
             _uiState.update { state ->
                 if (state.activeServer.id == server.id) {
                     state.copy(resolutionState = result)
@@ -1092,8 +1127,10 @@ class PlayerViewModel(
         viewModelScope.launch {
             runCatching {
                 val lang = repository.preferencesFlow.first().language
-                val seasonDetail = repository.fetchSeasonDetail(args.mediaId, season, lang)
-                seasonDetail.episodes.firstOrNull { it.episodeNumber == currentEpisode + 1 }
+                withContext(Dispatchers.IO) {
+                    val seasonDetail = repository.fetchSeasonDetail(args.mediaId, season, lang)
+                    seasonDetail.episodes.firstOrNull { it.episodeNumber == currentEpisode + 1 }
+                }
             }.getOrNull()?.let { next ->
                 _uiState.update { it.copy(nextEpisode = next) }
             }
