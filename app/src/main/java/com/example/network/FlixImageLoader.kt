@@ -14,18 +14,9 @@ import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
-/**
- * Single global Coil 2.x [ImageLoader] configured strictly for a lightweight streaming client:
- * - Dedicated OkHttpClient with `.cache(null)` so images are NEVER double-cached on disk.
- * - `MemoryCache` capped at **10% of max heap**.
- * - `DiskCache` strictly capped at **12 MB** (`12L * 1024 * 1024`) inside `cacheDir/image_cache`.
- * - Hardware bitmap decoding + `RGB_565` enabled for opaque posters/backdrops (50% RAM savings).
- * - Supports per-request `diskCachePolicy` so full-screen high-res backdrops use
- *   [CachePolicy.DISABLED] on disk while remaining smooth in RAM.
- */
 object FlixImageLoader {
     const val MEMORY_CACHE_HEAP_PERCENT = 0.10
-    const val DISK_CACHE_MAX_BYTES = 12L * 1024L * 1024L // Strict 12 MB disk cap
+    const val DISK_CACHE_MAX_BYTES = 12L * 1024L * 1024L
 
     @Volatile
     private var instance: ImageLoader? = null
@@ -38,15 +29,15 @@ object FlixImageLoader {
 
     private fun buildLoader(appContext: Context): ImageLoader {
         val imageDispatcher = Dispatcher().apply {
-            maxRequests = 28
-            maxRequestsPerHost = 8
+            maxRequests = 16
+            maxRequestsPerHost = 6
         }
         val imageHttpClient = OkHttpClient.Builder()
             .dispatcher(imageDispatcher)
-            .cache(null) // Rely exclusively on Coil's strict 12 MB DiskCache (zero double-caching)
+            .cache(null)
             .connectionPool(ConnectionPool(6, 2, TimeUnit.MINUTES))
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(16, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(14, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
 
@@ -71,14 +62,10 @@ object FlixImageLoader {
             .allowHardware(true)
             .allowRgb565(true)
             .respectCacheHeaders(false)
-            .crossfade(160)
+            .crossfade(100)
             .build()
     }
 
-    /**
-     * Trims decoded in-memory bitmaps in response to OS memory/background signals
-     * without disturbing currently displayed images or active playback.
-     */
     @Suppress("DEPRECATION")
     fun trimMemory(level: Int) {
         val memCache = instance?.memoryCache ?: return
@@ -93,10 +80,6 @@ object FlixImageLoader {
         instance?.memoryCache?.clear()
     }
 
-    /**
-     * Emergency clean reset of Coil's disk cache (only invoked by [CacheManager] if
-     * protected journals still push total cache beyond the 16 MB watchdog threshold).
-     */
     @OptIn(ExperimentalCoilApi::class)
     fun clearDiskCacheIfInitialized(context: Context) {
         val loader = instance
@@ -111,24 +94,18 @@ object FlixImageLoader {
         }
     }
 
-    /**
-     * Builds a pre-sized [ImageRequest] matching target container pixel dimensions so Coil
-     * downsamples at decode time. Pass `diskCachePolicy = CachePolicy.DISABLED` for large
-     * full-screen backdrops so they stay in RAM without consuming the 12 MB disk budget.
-     */
     fun buildSizedRequest(
         context: Context,
         url: String?,
         widthPx: Int,
         heightPx: Int,
-        crossfadeMs: Int = 160,
+        crossfadeMs: Int = 100,
         allowRgb565: Boolean = true,
         maxDimensionPx: Int = 780,
         diskCachePolicy: CachePolicy = CachePolicy.ENABLED
     ): ImageRequest {
         val safeW = widthPx.coerceIn(64, maxDimensionPx)
         val safeH = heightPx.coerceIn(64, (maxDimensionPx * 1.5f).toInt())
-        // Quantize to 64px buckets so similar grid & carousel cards share the same RAM bitmap
         val bucketW = ((safeW + 63) / 64) * 64
         val bucketH = ((safeH + 63) / 64) * 64
         val formatTag = if (allowRgb565) "565" else "8888"
