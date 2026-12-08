@@ -22,11 +22,6 @@ import androidx.compose.ui.unit.sp
 import com.example.model.MediaItem
 import com.example.ui.theme.PureWhite
 
-/**
- * Horizontal poster carousel with stable item keys, contentType, pre-sized decoding,
- * and consistent card height (via fixed 2:3 aspect ratio + locked 2-line title inside PosterCard)
- * so lower sections never jump vertically while scrolling horizontally.
- */
 @Composable
 fun MediaCarouselRow(
     title: String,
@@ -38,6 +33,8 @@ fun MediaCarouselRow(
     showProgress: Boolean = false
 ) {
     if (items.isEmpty()) return
+
+    val cardModifier = remember(cardWidth) { Modifier.width(cardWidth) }
 
     Column(modifier = modifier.fillMaxWidth()) {
         Text(
@@ -70,7 +67,7 @@ fun MediaCarouselRow(
                     decodeWidthDp = cardWidth,
                     showProgress = showProgress,
                     onClick = handleClick,
-                    modifier = Modifier.width(cardWidth)
+                    modifier = cardModifier
                 )
             }
         }
