@@ -23,6 +23,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,22 +39,34 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.Audiotrack
+import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeveloperBoard
 import androidx.compose.material.icons.filled.Forward10
+import androidx.compose.material.icons.filled.Hd
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.filled.ScreenLockPortrait
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.Swipe
+import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -78,6 +91,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -91,12 +106,15 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -107,8 +125,6 @@ import com.example.model.MediaType
 import com.example.model.PlayerLaunchArgs
 import com.example.model.StreamResolutionState
 import com.example.model.StreamServer
-import com.example.ui.components.PlayerRuntimeErrorOverlay
-import com.example.ui.theme.OnWhiteButton
 import com.example.ui.theme.PureWhite
 import com.example.ui.theme.SoftWhite
 import com.example.ui.theme.TealAccent
@@ -117,21 +133,25 @@ import com.example.viewmodel.PlayerViewModel
 import kotlinx.coroutines.delay
 
 private const val SEEK_INCREMENT_MS = 10_000L
-private const val PLAYER_MIN_BUFFER_MS = 6_000
-private const val PLAYER_MAX_BUFFER_MS = 15_000
-private const val PLAYER_START_BUFFER_MS = 1_500
-private const val PLAYER_REBUFFER_MS = 2_500
-private const val PLAYER_BACK_BUFFER_MS = 3_000
-private const val PLAYER_TARGET_BUFFER_BYTES = 12 * 1024 * 1024
+private const val SKIP_INTRO_TARGET_MS = 85_000L
 private const val DEFAULT_ENCODED_HOST = "aHR0cHM6Ly92aXhzcmMudG8="
 private const val VIDSRC_EMBED_HOST = "https://vidsrc.mov"
 private const val VIDSRC_ONLINE_HOST = "https://vidsrc.online"
 
-private enum class ActivePlayerMode(val label: String) {
+private enum class PlayerSourceType(val displayName: String) {
     VIDSRC("VidSrc"),
     ONLINE("VidSrc Online"),
-    WEB("Web Embed"),
-    EXO("ExoPlayer")
+    WEB("Web Server"),
+    DIRECT("Direct Stream")
+}
+
+private enum class SettingsSubView {
+    MAIN,
+    QUALITY,
+    AUDIO,
+    CAPTIONS,
+    SPEED,
+    SERVERS
 }
 
 private fun resolveDefaultStreamHost(): String = runCatching {
@@ -234,11 +254,11 @@ fun buildVidSrcOnlineUrl(
 
 private fun openInExternalPlayer(
     context: Context,
-    streamUrl: String,
+    targetUrl: String,
     title: String
 ) {
-    if (streamUrl.isBlank()) return
-    val uri = Uri.parse(streamUrl)
+    if (targetUrl.isBlank()) return
+    val uri = Uri.parse(targetUrl)
     val viewIntent = Intent(Intent.ACTION_VIEW).apply {
         setDataAndType(uri, "video/*")
         putExtra(Intent.EXTRA_TITLE, title)
@@ -285,35 +305,54 @@ fun PlayerScreen(
     val hasValidVidSrcOnlineUrl = remember(args) {
         buildVidSrcOnlineUrl(args).isNotBlank()
     }
+    val resolvedStream = (state.resolutionState as? StreamResolutionState.Ready)?.stream
+    val hasDirectStream = !resolvedStream?.streamUrl.isNullOrBlank()
 
-    var activeMode by remember(args, hasValidVidSrcUrl, hasValidVidSrcOnlineUrl, hasValidStreamHost, startInWebMode) {
+    val availableSources = remember(hasValidVidSrcUrl, hasValidVidSrcOnlineUrl, hasValidStreamHost, hasDirectStream) {
+        buildList {
+            if (hasValidVidSrcUrl) add(PlayerSourceType.VIDSRC)
+            if (hasValidVidSrcOnlineUrl) add(PlayerSourceType.ONLINE)
+            if (hasValidStreamHost) add(PlayerSourceType.WEB)
+            if (hasDirectStream) add(PlayerSourceType.DIRECT)
+        }
+    }
+
+    var selectedSource by remember(args, hasValidVidSrcUrl, hasValidVidSrcOnlineUrl, hasValidStreamHost, hasDirectStream, startInWebMode) {
         mutableStateOf(
             when {
-                hasValidVidSrcUrl -> ActivePlayerMode.VIDSRC
-                hasValidVidSrcOnlineUrl -> ActivePlayerMode.ONLINE
-                startInWebMode && hasValidStreamHost -> ActivePlayerMode.WEB
-                else -> ActivePlayerMode.EXO
+                hasValidVidSrcUrl -> PlayerSourceType.VIDSRC
+                hasValidVidSrcOnlineUrl -> PlayerSourceType.ONLINE
+                startInWebMode && hasValidStreamHost -> PlayerSourceType.WEB
+                hasDirectStream -> PlayerSourceType.DIRECT
+                else -> PlayerSourceType.VIDSRC
             }
         )
     }
-    val useWebEmbed = activeMode != ActivePlayerMode.EXO
+
+    // Player settings state matching the reference UI
+    var selectedQuality by remember { mutableStateOf("720p") }
+    var selectedAudio by remember { mutableStateOf("Track 1") }
+    var selectedCaptions by remember { mutableStateOf("Off") }
+    var extraBuffering by remember { mutableStateOf(false) }
+    var softwareDecoder by remember { mutableStateOf(false) }
+    var gesturesEnabled by remember { mutableStateOf(true) }
+    var keepScreenOnWhenPaused by remember { mutableStateOf(false) }
+    var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
 
     var isPlaying by remember { mutableStateOf(true) }
-    var isBuffering by remember { mutableStateOf(true) }
-    var playbackError by remember { mutableStateOf<String?>(null) }
+    var isBuffering by remember { mutableStateOf(false) }
     val currentPositionState = remember { mutableLongStateOf(0L) }
     val bufferedPositionState = remember { mutableLongStateOf(0L) }
     val durationState = remember { mutableLongStateOf(0L) }
     var isSeeking by remember { mutableStateOf(false) }
     var controlsVisible by remember { mutableStateOf(true) }
     var controlsLocked by remember { mutableStateOf(false) }
-    var settingsDrawerOpen by remember { mutableStateOf(false) }
+    var settingsOpen by remember { mutableStateOf(false) }
+    var settingsSubView by remember { mutableStateOf(SettingsSubView.MAIN) }
     var lastInteractionTick by remember { mutableIntStateOf(0) }
-    var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
-    var reloadCounter by remember { mutableIntStateOf(0) }
-    var pendingSeekMs by remember { mutableLongStateOf(0L) }
     var initialResumeApplied by remember { mutableStateOf(false) }
 
+    // Single locked Landscape orientation for the entire player session
     DisposableEffect(context) {
         val activity = context.findActivity()
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
@@ -331,24 +370,50 @@ fun PlayerScreen(
         }
     }
 
-    val exoPlayer = remember(context) {
+    // Update keep-screen-on dynamically when paused if enabled in Settings
+    DisposableEffect(context, isPlaying, keepScreenOnWhenPaused) {
+        val window = context.findActivity()?.window
+        if (window != null) {
+            val shouldKeepOn = isPlaying || keepScreenOnWhenPaused
+            if (shouldKeepOn) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+        onDispose { }
+    }
+
+    val exoPlayer = remember(context, extraBuffering, softwareDecoder) {
+        val minBuf = if (extraBuffering) 15_000 else 6_000
+        val maxBuf = if (extraBuffering) 40_000 else 15_000
+        val startBuf = if (extraBuffering) 3_000 else 1_500
+        val rebuf = if (extraBuffering) 5_000 else 2_500
+        val backBuf = if (extraBuffering) 10_000 else 3_000
+        val targetBytes = if (extraBuffering) 28 * 1024 * 1024 else 12 * 1024 * 1024
+
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("FlixVisionAndroid/1.0 (Media3 Streaming Client)")
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(14_000)
-            .setReadTimeoutMs(18_000)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(20_000)
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(
-                PLAYER_MIN_BUFFER_MS,
-                PLAYER_MAX_BUFFER_MS,
-                PLAYER_START_BUFFER_MS,
-                PLAYER_REBUFFER_MS
-            )
-            .setTargetBufferBytes(PLAYER_TARGET_BUFFER_BYTES)
+            .setBufferDurationsMs(minBuf, maxBuf, startBuf, rebuf)
+            .setTargetBufferBytes(targetBytes)
             .setPrioritizeTimeOverSizeThresholds(false)
-            .setBackBuffer(PLAYER_BACK_BUFFER_MS, false)
+            .setBackBuffer(backBuf, false)
             .build()
+        val renderersFactory = DefaultRenderersFactory(context).apply {
+            setExtensionRendererMode(
+                if (softwareDecoder) {
+                    DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+                } else {
+                    DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF
+                }
+            )
+        }
         ExoPlayer.Builder(context)
+            .setRenderersFactory(renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
             .setLoadControl(loadControl)
             .setSeekBackIncrementMs(SEEK_INCREMENT_MS)
@@ -356,6 +421,21 @@ fun PlayerScreen(
             .build().apply {
                 playWhenReady = true
             }
+    }
+
+    // Apply quality max video bitrate selection to ExoPlayer when available
+    LaunchedEffect(exoPlayer, selectedQuality) {
+        val maxBitrate = when (selectedQuality) {
+            "480p" -> 1_200_000
+            "720p" -> 2_800_000
+            "1080p" -> 6_000_000
+            else -> Int.MAX_VALUE
+        }
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .setMaxVideoBitrate(maxBitrate)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, selectedCaptions == "Off")
+            .build()
     }
 
     val latestActiveServer by rememberUpdatedState(state.activeServer)
@@ -368,7 +448,6 @@ fun PlayerScreen(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
-                    playbackError = null
                     durationState.longValue = exoPlayer.duration.coerceAtLeast(0L)
                 } else if (playbackState == Player.STATE_ENDED) {
                     val dur = exoPlayer.duration.coerceAtLeast(0L)
@@ -388,8 +467,6 @@ fun PlayerScreen(
 
             override fun onPlayerError(error: PlaybackException) {
                 isBuffering = false
-                controlsVisible = true
-                playbackError = error.localizedMessage ?: error.errorCodeName
             }
         }
         exoPlayer.addListener(listener)
@@ -421,11 +498,10 @@ fun PlayerScreen(
         }
     }
 
-    val resolvedStream = (state.resolutionState as? StreamResolutionState.Ready)?.stream
+    val isDirectSourceActive = selectedSource == PlayerSourceType.DIRECT && hasDirectStream
 
-    LaunchedEffect(useWebEmbed, state.resumeLoaded, state.resolutionState, reloadCounter) {
-        if (useWebEmbed) {
-            playbackError = null
+    LaunchedEffect(isDirectSourceActive, state.resumeLoaded, resolvedStream?.streamUrl) {
+        if (!isDirectSourceActive || !state.resumeLoaded || resolvedStream == null) {
             isBuffering = false
             if (exoPlayer.mediaItemCount > 0) {
                 exoPlayer.stop()
@@ -433,79 +509,39 @@ fun PlayerScreen(
             }
             return@LaunchedEffect
         }
-        when (val resolution = state.resolutionState) {
-            is StreamResolutionState.Resolving -> {
-                playbackError = null
-                isBuffering = false
-                if (exoPlayer.mediaItemCount > 0) {
-                    exoPlayer.stop()
-                    exoPlayer.clearMediaItems()
-                }
-            }
-
-            is StreamResolutionState.Unavailable -> {
-                playbackError = null
-                isBuffering = false
-                isPlaying = false
-                controlsVisible = true
-                if (exoPlayer.mediaItemCount > 0) {
-                    exoPlayer.stop()
-                    exoPlayer.clearMediaItems()
-                }
-            }
-
-            is StreamResolutionState.Ready -> {
-                if (!state.resumeLoaded) return@LaunchedEffect
-                val startPos = when {
-                    pendingSeekMs > 0L -> pendingSeekMs.also { pendingSeekMs = 0L }
-                    !initialResumeApplied && state.savedResumeMs > 0L -> {
-                        initialResumeApplied = true
-                        state.savedResumeMs
-                    }
-                    else -> {
-                        initialResumeApplied = true
-                        0L
-                    }
-                }
-                playbackError = null
-                isBuffering = true
-                exoPlayer.setMediaItem(MediaItem.fromUri(resolution.stream.streamUrl), startPos)
-                exoPlayer.setPlaybackSpeed(state.playbackSpeed)
-                exoPlayer.prepare()
-                exoPlayer.playWhenReady = true
-            }
+        val startPos = if (!initialResumeApplied && state.savedResumeMs > 0L) {
+            initialResumeApplied = true
+            state.savedResumeMs
+        } else {
+            initialResumeApplied = true
+            0L
         }
+        isBuffering = true
+        exoPlayer.setMediaItem(MediaItem.fromUri(resolvedStream.streamUrl), startPos)
+        exoPlayer.setPlaybackSpeed(state.playbackSpeed)
+        exoPlayer.prepare()
+        exoPlayer.playWhenReady = true
     }
 
     LaunchedEffect(state.playbackSpeed) {
         exoPlayer.setPlaybackSpeed(state.playbackSpeed)
     }
 
-    LaunchedEffect(useWebEmbed, controlsVisible, exoPlayer) {
-        if (!useWebEmbed && controlsVisible && !isSeeking) {
-            currentPositionState.longValue = exoPlayer.currentPosition.coerceAtLeast(0L)
-            bufferedPositionState.longValue = exoPlayer.bufferedPosition.coerceAtLeast(0L)
-            val dur = exoPlayer.duration
-            if (dur > 0L) durationState.longValue = dur
-        }
-    }
-
     val latestControlsVisible by rememberUpdatedState(controlsVisible)
     val latestIsSeeking by rememberUpdatedState(isSeeking)
-    val latestUseWebEmbed by rememberUpdatedState(useWebEmbed)
-    val latestSettingsOpen by rememberUpdatedState(settingsDrawerOpen)
+    val latestDirectActive by rememberUpdatedState(isDirectSourceActive)
 
     LaunchedEffect(exoPlayer) {
         var tick = 0
         while (true) {
-            if (!latestUseWebEmbed && latestControlsVisible && !latestIsSeeking) {
+            if (latestDirectActive && latestControlsVisible && !latestIsSeeking) {
                 currentPositionState.longValue = exoPlayer.currentPosition.coerceAtLeast(0L)
                 bufferedPositionState.longValue = exoPlayer.bufferedPosition.coerceAtLeast(0L)
                 val dur = exoPlayer.duration
                 if (dur > 0L) durationState.longValue = dur
             }
             tick++
-            if (!latestUseWebEmbed && tick % 20 == 0 && exoPlayer.duration > 0L) {
+            if (latestDirectActive && tick % 20 == 0 && exoPlayer.duration > 0L) {
                 viewModel.persistProgress(
                     positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
                     durationMs = exoPlayer.duration.coerceAtLeast(0L)
@@ -516,24 +552,20 @@ fun PlayerScreen(
     }
 
     LaunchedEffect(
-        useWebEmbed,
+        isDirectSourceActive,
         controlsVisible,
         controlsLocked,
-        settingsDrawerOpen,
+        settingsOpen,
         isPlaying,
         isSeeking,
-        playbackError,
-        state.resolutionState,
         lastInteractionTick
     ) {
-        if (!useWebEmbed &&
+        if (isDirectSourceActive &&
             controlsVisible &&
             !controlsLocked &&
-            !settingsDrawerOpen &&
+            !settingsOpen &&
             isPlaying &&
-            !isSeeking &&
-            playbackError == null &&
-            state.resolutionState is StreamResolutionState.Ready
+            !isSeeking
         ) {
             delay(4_200L)
             controlsVisible = false
@@ -550,9 +582,9 @@ fun PlayerScreen(
     }
 
     val resizeLabel = when (resizeMode) {
-        AspectRatioFrameLayout.RESIZE_MODE_FILL -> strings.aspectFill
-        AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> strings.aspectZoom
-        else -> strings.aspectFit
+        AspectRatioFrameLayout.RESIZE_MODE_FILL -> "Fill"
+        AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "Zoom"
+        else -> "Fit"
     }
 
     val webStartAtSeconds = remember(args.startAtSeconds, state.savedResumeMs, state.resumeLoaded) {
@@ -564,37 +596,68 @@ fun PlayerScreen(
         if (fromDbSec > 0L) fromDbSec else args.startAtSeconds.coerceAtLeast(0L)
     }
 
-    val currentEmbedUrl = remember(activeMode, effectiveHost, args, webStartAtSeconds, reloadCounter) {
-        when (activeMode) {
-            ActivePlayerMode.VIDSRC -> buildVidSrcEmbedUrl(args = args, startAtSeconds = webStartAtSeconds)
-            ActivePlayerMode.ONLINE -> buildVidSrcOnlineUrl(args = args)
-            ActivePlayerMode.WEB -> buildDynamicStreamUrl(
+    val activeEmbedUrl = remember(selectedSource, effectiveHost, args, webStartAtSeconds) {
+        when (selectedSource) {
+            PlayerSourceType.VIDSRC -> buildVidSrcEmbedUrl(args = args, startAtSeconds = webStartAtSeconds)
+            PlayerSourceType.ONLINE -> buildVidSrcOnlineUrl(args = args)
+            PlayerSourceType.WEB -> buildDynamicStreamUrl(
                 host = effectiveHost,
                 args = args,
                 startAtSeconds = webStartAtSeconds
             )
-            ActivePlayerMode.EXO -> ""
+            PlayerSourceType.DIRECT -> ""
         }
     }
 
-    val externalStreamTarget = remember(activeMode, currentEmbedUrl, resolvedStream) {
+    val externalPlayerUrl = remember(selectedSource, activeEmbedUrl, resolvedStream) {
         when {
-            activeMode == ActivePlayerMode.EXO && resolvedStream != null -> resolvedStream.streamUrl
-            currentEmbedUrl.isNotBlank() -> currentEmbedUrl
+            selectedSource == PlayerSourceType.DIRECT && resolvedStream != null -> resolvedStream.streamUrl
+            activeEmbedUrl.isNotBlank() -> activeEmbedUrl
             else -> resolvedStream?.streamUrl.orEmpty()
         }
     }
 
+    // Unified single-surface container: switching servers never swaps layout structure or flickers
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
+            .pointerInput(gesturesEnabled, controlsLocked, isDirectSourceActive) {
+                if (gesturesEnabled && !controlsLocked && isDirectSourceActive) {
+                    var accumulatedDx = 0f
+                    detectHorizontalDragGestures(
+                        onDragStart = { accumulatedDx = 0f },
+                        onHorizontalDrag = { _, dragAmount -> accumulatedDx += dragAmount },
+                        onDragEnd = {
+                            if (accumulatedDx > 80f) {
+                                val dur = exoPlayer.duration
+                                val maxPos = if (dur > 0L) dur else Long.MAX_VALUE
+                                val target = (exoPlayer.currentPosition + SEEK_INCREMENT_MS).coerceAtMost(maxPos)
+                                exoPlayer.seekTo(target)
+                                currentPositionState.longValue = target
+                                controlsVisible = true
+                                lastInteractionTick++
+                            } else if (accumulatedDx < -80f) {
+                                val target = (exoPlayer.currentPosition - SEEK_INCREMENT_MS).coerceAtLeast(0L)
+                                exoPlayer.seekTo(target)
+                                currentPositionState.longValue = target
+                                controlsVisible = true
+                                lastInteractionTick++
+                            }
+                        }
+                    )
+                }
+            }
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
             ) {
-                if (settingsDrawerOpen) {
-                    settingsDrawerOpen = false
+                if (settingsOpen) {
+                    if (settingsSubView != SettingsSubView.MAIN) {
+                        settingsSubView = SettingsSubView.MAIN
+                    } else {
+                        settingsOpen = false
+                    }
                 } else {
                     controlsVisible = !controlsVisible
                     lastInteractionTick++
@@ -602,24 +665,12 @@ fun PlayerScreen(
             }
             .testTag("player_screen")
     ) {
-        if (useWebEmbed && currentEmbedUrl.isNotBlank()) {
-            CleanWebPlayerView(
-                url = currentEmbedUrl,
-                isReadyToLoad = state.resumeLoaded,
-                title = args.title,
-                subtitle = subtitleText,
-                externalUrl = externalStreamTarget,
-                onNavigateBack = onNavigateBack,
-                onOpenExternal = { openInExternalPlayer(context, externalStreamTarget, args.title) },
-                modifier = Modifier.fillMaxSize()
-            )
-        } else {
+        if (isDirectSourceActive) {
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
                         player = exoPlayer
                         useController = false
-                        keepScreenOn = true
                         layoutParams = ViewGroup.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT
@@ -637,227 +688,259 @@ fun PlayerScreen(
                     .testTag("exo_player_view")
             )
 
-            if (resolvedStream != null && isBuffering && playbackError == null) {
-                Column(
-                    modifier = Modifier.align(Alignment.Center),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    CircularProgressIndicator(
-                        color = TealAccent,
-                        strokeWidth = 3.dp,
-                        modifier = Modifier.size(44.dp)
-                    )
-                    Text(
-                        text = "${strings.buffering} (${resolvedStream.qualityBadge})",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = SoftWhite
-                    )
-                }
-            }
-
-            if (controlsLocked) {
-                Box(
+            if (isBuffering) {
+                CircularProgressIndicator(
+                    color = TealAccent,
+                    strokeWidth = 3.dp,
                     modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .navigationBarsPadding()
-                        .padding(end = 20.dp, bottom = 18.dp)
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.65f))
-                        .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
-                        .clickable {
-                            controlsLocked = false
-                            controlsVisible = true
-                            lastInteractionTick++
-                        }
-                        .padding(10.dp)
-                        .testTag("player_unlock_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Lock,
-                        contentDescription = "Unlock controls",
-                        tint = TealAccent,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
+                        .size(44.dp)
+                        .align(Alignment.Center)
+                )
             }
-
-            AnimatedVisibility(
-                visible = resolvedStream != null && controlsVisible && !controlsLocked && playbackError == null,
-                enter = fadeIn(),
-                exit = fadeOut(),
+        } else if (activeEmbedUrl.isNotBlank()) {
+            SeamlessEmbedSurface(
+                url = activeEmbedUrl,
+                isReadyToLoad = state.resumeLoaded,
                 modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        // Skip intro pill when within the opening window
+        val currentSec = currentPositionState.longValue / 1000L
+        if (isDirectSourceActive && !controlsLocked && currentSec in 5L..80L && controlsVisible) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .navigationBarsPadding()
+                    .padding(end = 24.dp, bottom = 74.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(6.dp))
+                    .clickable {
+                        val target = SKIP_INTRO_TARGET_MS.coerceAtMost(
+                            exoPlayer.duration.takeIf { it > 0L } ?: SKIP_INTRO_TARGET_MS
+                        )
+                        exoPlayer.seekTo(target)
+                        currentPositionState.longValue = target
+                        lastInteractionTick++
+                    }
+                    .padding(horizontal = 14.dp, vertical = 7.dp)
+                    .testTag("player_skip_intro_button")
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                colorStops = arrayOf(
-                                    0.0f to Color.Black.copy(alpha = 0.78f),
-                                    0.25f to Color.Black.copy(alpha = 0.16f),
-                                    0.72f to Color.Black.copy(alpha = 0.20f),
-                                    1.0f to Color.Black.copy(alpha = 0.86f)
-                                )
+                Text(
+                    text = "Skip intro",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
+                    color = PureWhite
+                )
+            }
+        }
+
+        // Lock button when controls are locked
+        if (controlsLocked) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .navigationBarsPadding()
+                    .padding(end = 24.dp, bottom = 18.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .clickable {
+                        controlsLocked = false
+                        controlsVisible = true
+                        lastInteractionTick++
+                    }
+                    .padding(10.dp)
+                    .testTag("player_unlock_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Lock,
+                    contentDescription = "Unlock controls",
+                    tint = PureWhite,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+
+        // Clean unified top & bottom overlay (never changes layout when switching servers)
+        AnimatedVisibility(
+            visible = controlsVisible && !controlsLocked && !settingsOpen,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            colorStops = arrayOf(
+                                0.0f to Color.Black.copy(alpha = 0.72f),
+                                0.25f to Color.Black.copy(alpha = 0.12f),
+                                0.74f to Color.Black.copy(alpha = 0.14f),
+                                1.0f to Color.Black.copy(alpha = 0.80f)
                             )
                         )
+                    )
+            ) {
+                // Top bar: Back + Title + Subtitle on left; External Player icon on right
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                        .align(Alignment.TopCenter),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // Clean top bar: Back + Title/Year on left, External Player button on right
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .statusBarsPadding()
-                            .padding(horizontal = 14.dp, vertical = 10.dp)
-                            .align(Alignment.TopCenter),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(
-                            onClick = {
+                    IconButton(
+                        onClick = {
+                            if (isDirectSourceActive) {
                                 viewModel.persistProgress(
                                     positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
                                     durationMs = exoPlayer.duration.coerceAtLeast(0L)
                                 )
-                                onNavigateBack()
-                            },
-                            modifier = Modifier
-                                .size(44.dp)
-                                .testTag("player_back_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = strings.back,
-                                tint = PureWhite,
-                                modifier = Modifier.size(25.dp)
-                            )
-                        }
+                            }
+                            onNavigateBack()
+                        },
+                        modifier = Modifier
+                            .size(44.dp)
+                            .testTag("player_back_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = strings.back,
+                            tint = PureWhite,
+                            modifier = Modifier.size(25.dp)
+                        )
+                    }
 
-                        Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
 
-                        Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = args.title,
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = PureWhite,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (subtitleText.isNotBlank()) {
                             Text(
-                                text = args.title,
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = PureWhite,
+                                text = subtitleText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            if (subtitleText.isNotBlank()) {
-                                Text(
-                                    text = subtitleText,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = TextSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-
-                        if (externalStreamTarget.isNotBlank()) {
-                            IconButton(
-                                onClick = {
-                                    lastInteractionTick++
-                                    exoPlayer.pause()
-                                    openInExternalPlayer(context, externalStreamTarget, args.title)
-                                },
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .testTag("player_external_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.OpenInNew,
-                                    contentDescription = "External player",
-                                    tint = PureWhite,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
                         }
                     }
 
-                    // Center transport controls: Rewind 10s, Play/Pause, Forward 10s
-                    if (!isBuffering) {
-                        Row(
-                            modifier = Modifier.align(Alignment.Center),
-                            horizontalArrangement = Arrangement.spacedBy(34.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                    if (externalPlayerUrl.isNotBlank()) {
+                        IconButton(
+                            onClick = {
+                                lastInteractionTick++
+                                if (isDirectSourceActive) exoPlayer.pause()
+                                openInExternalPlayer(context, externalPlayerUrl, args.title)
+                            },
+                            modifier = Modifier
+                                .size(44.dp)
+                                .testTag("player_external_button")
                         ) {
-                            IconButton(
-                                onClick = {
-                                    lastInteractionTick++
-                                    val target = (exoPlayer.currentPosition - SEEK_INCREMENT_MS).coerceAtLeast(0L)
-                                    exoPlayer.seekTo(target)
-                                    currentPositionState.longValue = target
-                                },
-                                modifier = Modifier
-                                    .size(54.dp)
-                                    .testTag("player_rewind_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Replay10,
-                                    contentDescription = "Rewind 10 seconds",
-                                    tint = PureWhite,
-                                    modifier = Modifier.size(32.dp)
-                                )
-                            }
-
-                            IconButton(
-                                onClick = {
-                                    lastInteractionTick++
-                                    if (exoPlayer.isPlaying) {
-                                        exoPlayer.pause()
-                                        viewModel.persistProgress(
-                                            positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
-                                            durationMs = exoPlayer.duration.coerceAtLeast(0L)
-                                        )
-                                    } else {
-                                        if (exoPlayer.playbackState == Player.STATE_ENDED) {
-                                            exoPlayer.seekTo(0L)
-                                        }
-                                        exoPlayer.play()
-                                    }
-                                },
-                                modifier = Modifier
-                                    .size(64.dp)
-                                    .testTag("player_play_pause_button")
-                            ) {
-                                Icon(
-                                    imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                    contentDescription = "Play or pause",
-                                    tint = PureWhite,
-                                    modifier = Modifier.size(42.dp)
-                                )
-                            }
-
-                            IconButton(
-                                onClick = {
-                                    lastInteractionTick++
-                                    val dur = exoPlayer.duration
-                                    val maxPos = if (dur > 0L) dur else Long.MAX_VALUE
-                                    val target = (exoPlayer.currentPosition + SEEK_INCREMENT_MS).coerceAtMost(maxPos)
-                                    exoPlayer.seekTo(target)
-                                    currentPositionState.longValue = target
-                                },
-                                modifier = Modifier
-                                    .size(54.dp)
-                                    .testTag("player_forward_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Forward10,
-                                    contentDescription = "Forward 10 seconds",
-                                    tint = PureWhite,
-                                    modifier = Modifier.size(32.dp)
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.Filled.OpenInNew,
+                                contentDescription = "External player",
+                                tint = PureWhite,
+                                modifier = Modifier.size(22.dp)
+                            )
                         }
                     }
+                }
 
-                    // Bottom bar: Timeline + Time on left, Lock + Next Episode + Settings on right
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .align(Alignment.BottomCenter)
-                            .navigationBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                // Center transport controls for direct playback
+                if (isDirectSourceActive && !isBuffering) {
+                    Row(
+                        modifier = Modifier.align(Alignment.Center),
+                        horizontalArrangement = Arrangement.spacedBy(36.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        IconButton(
+                            onClick = {
+                                lastInteractionTick++
+                                val target = (exoPlayer.currentPosition - SEEK_INCREMENT_MS).coerceAtLeast(0L)
+                                exoPlayer.seekTo(target)
+                                currentPositionState.longValue = target
+                            },
+                            modifier = Modifier
+                                .size(54.dp)
+                                .testTag("player_rewind_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Replay10,
+                                contentDescription = "Rewind 10 seconds",
+                                tint = PureWhite,
+                                modifier = Modifier.size(32.dp)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = {
+                                lastInteractionTick++
+                                if (exoPlayer.isPlaying) {
+                                    exoPlayer.pause()
+                                    viewModel.persistProgress(
+                                        positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                                        durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                                    )
+                                } else {
+                                    if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                                        exoPlayer.seekTo(0L)
+                                    }
+                                    exoPlayer.play()
+                                }
+                            },
+                            modifier = Modifier
+                                .size(64.dp)
+                                .testTag("player_play_pause_button")
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                contentDescription = "Play or pause",
+                                tint = PureWhite,
+                                modifier = Modifier.size(42.dp)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = {
+                                lastInteractionTick++
+                                val dur = exoPlayer.duration
+                                val maxPos = if (dur > 0L) dur else Long.MAX_VALUE
+                                val target = (exoPlayer.currentPosition + SEEK_INCREMENT_MS).coerceAtMost(maxPos)
+                                exoPlayer.seekTo(target)
+                                currentPositionState.longValue = target
+                            },
+                            modifier = Modifier
+                                .size(54.dp)
+                                .testTag("player_forward_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Forward10,
+                                contentDescription = "Forward 10 seconds",
+                                tint = PureWhite,
+                                modifier = Modifier.size(32.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Bottom controls: Timeline (when direct) + Lock, Next, Aspect/Zoom, Settings
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    if (isDirectSourceActive) {
                         PlayerTimelineSection(
                             currentPositionProvider = { currentPositionState.longValue },
                             bufferedPositionProvider = { bufferedPositionState.longValue },
@@ -874,253 +957,481 @@ fun PlayerScreen(
                                 lastInteractionTick++
                             },
                             trailingActions = {
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    IconButton(
-                                        onClick = {
-                                            controlsLocked = true
-                                            controlsVisible = false
-                                        },
-                                        modifier = Modifier
-                                            .size(36.dp)
-                                            .testTag("player_lock_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.LockOpen,
-                                            contentDescription = "Lock controls",
-                                            tint = PureWhite,
-                                            modifier = Modifier.size(20.dp)
-                                        )
+                                BottomActionCluster(
+                                    hasNextEpisode = state.nextEpisode != null,
+                                    onLock = {
+                                        controlsLocked = true
+                                        controlsVisible = false
+                                    },
+                                    onNextEpisode = {
+                                        state.nextEpisode?.let { nextEp ->
+                                            viewModel.persistProgress(
+                                                positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                                                durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                                            )
+                                            onPlayNextEpisode(nextEp, state.activeServer)
+                                        }
+                                    },
+                                    onCycleZoom = {
+                                        lastInteractionTick++
+                                        resizeMode = when (resizeMode) {
+                                            AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                                            AspectRatioFrameLayout.RESIZE_MODE_FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                        }
+                                    },
+                                    onOpenSettings = {
+                                        settingsSubView = SettingsSubView.MAIN
+                                        settingsOpen = true
+                                        lastInteractionTick++
                                     }
-
+                                )
+                            }
+                        )
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            BottomActionCluster(
+                                hasNextEpisode = state.nextEpisode != null,
+                                onLock = {
+                                    controlsLocked = true
+                                    controlsVisible = false
+                                },
+                                onNextEpisode = {
                                     state.nextEpisode?.let { nextEp ->
-                                        IconButton(
-                                            onClick = {
+                                        onPlayNextEpisode(nextEp, state.activeServer)
+                                    }
+                                },
+                                onCycleZoom = {
+                                    lastInteractionTick++
+                                    resizeMode = when (resizeMode) {
+                                        AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                                        AspectRatioFrameLayout.RESIZE_MODE_FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                        else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                    }
+                                },
+                                onOpenSettings = {
+                                    settingsSubView = SettingsSubView.MAIN
+                                    settingsOpen = true
+                                    lastInteractionTick++
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Settings Drawer matching reference layout (Quality, Audio, Captions, Speed, Servers,
+        // Server with Extra Buffering, Software Decoder, Gestures, Keep screen on when paused, Manual Zoom)
+        AnimatedVisibility(
+            visible = settingsOpen,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {
+                        if (settingsSubView != SettingsSubView.MAIN) {
+                            settingsSubView = SettingsSubView.MAIN
+                        } else {
+                            settingsOpen = false
+                        }
+                    }
+            ) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .fillMaxHeight()
+                        .width(310.dp)
+                        .background(Color(0xFF1A1A1A))
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {}
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (settingsSubView != SettingsSubView.MAIN) {
+                                IconButton(
+                                    onClick = { settingsSubView = SettingsSubView.MAIN },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                        contentDescription = "Back",
+                                        tint = PureWhite,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(4.dp))
+                            }
+                            Text(
+                                text = when (settingsSubView) {
+                                    SettingsSubView.MAIN -> "Settings"
+                                    SettingsSubView.QUALITY -> "Quality"
+                                    SettingsSubView.AUDIO -> "Audio"
+                                    SettingsSubView.CAPTIONS -> "Captions"
+                                    SettingsSubView.SPEED -> "Speed"
+                                    SettingsSubView.SERVERS -> "Servers"
+                                },
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = PureWhite
+                            )
+                        }
+
+                        IconButton(
+                            onClick = {
+                                settingsOpen = false
+                                settingsSubView = SettingsSubView.MAIN
+                            },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "Close",
+                                tint = PureWhite
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(
+                        color = Color.White.copy(alpha = 0.12f),
+                        modifier = Modifier.padding(top = 8.dp)
+                    )
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        when (settingsSubView) {
+                            SettingsSubView.MAIN -> {
+                                SettingsOptionRow(
+                                    icon = Icons.Filled.Hd,
+                                    title = "Quality",
+                                    subtitle = selectedQuality,
+                                    onClick = { settingsSubView = SettingsSubView.QUALITY }
+                                )
+                                SettingsOptionRow(
+                                    icon = Icons.Filled.Audiotrack,
+                                    title = "Audio",
+                                    subtitle = selectedAudio,
+                                    onClick = { settingsSubView = SettingsSubView.AUDIO }
+                                )
+                                SettingsOptionRow(
+                                    icon = Icons.Filled.ClosedCaption,
+                                    title = "Captions",
+                                    subtitle = selectedCaptions,
+                                    onClick = { settingsSubView = SettingsSubView.CAPTIONS }
+                                )
+                                SettingsOptionRow(
+                                    icon = Icons.Filled.Speed,
+                                    title = "Speed",
+                                    subtitle = if (state.playbackSpeed == 1.0f) "Normal" else "${state.playbackSpeed}x",
+                                    onClick = { settingsSubView = SettingsSubView.SPEED }
+                                )
+                                SettingsOptionRow(
+                                    icon = Icons.Filled.Tv,
+                                    title = "Servers",
+                                    subtitle = selectedSource.displayName,
+                                    onClick = { settingsSubView = SettingsSubView.SERVERS }
+                                )
+                                SettingsOptionRow(
+                                    icon = Icons.Filled.Storage,
+                                    title = "Server with Extra Buffering",
+                                    subtitle = if (extraBuffering) "Enabled" else "Disabled (Default)",
+                                    onClick = { extraBuffering = !extraBuffering }
+                                )
+                                SettingsOptionRow(
+                                    icon = Icons.Filled.DeveloperBoard,
+                                    title = "Software Decoder",
+                                    subtitle = if (softwareDecoder) "Enabled" else "Disabled (Default)",
+                                    onClick = { softwareDecoder = !softwareDecoder }
+                                )
+                                SettingsOptionRow(
+                                    icon = Icons.Filled.Swipe,
+                                    title = "Gestures",
+                                    subtitle = if (gesturesEnabled) "On" else "Off",
+                                    onClick = { gesturesEnabled = !gesturesEnabled }
+                                )
+                                SettingsOptionRow(
+                                    icon = Icons.Filled.ScreenLockPortrait,
+                                    title = "Keep screen on when paused",
+                                    subtitle = if (keepScreenOnWhenPaused) "On" else "Off",
+                                    onClick = { keepScreenOnWhenPaused = !keepScreenOnWhenPaused }
+                                )
+                                SettingsOptionRow(
+                                    icon = Icons.Filled.AspectRatio,
+                                    title = "Manual Zoom",
+                                    subtitle = resizeLabel,
+                                    onClick = {
+                                        resizeMode = when (resizeMode) {
+                                            AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                                            AspectRatioFrameLayout.RESIZE_MODE_FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                        }
+                                    }
+                                )
+                            }
+
+                            SettingsSubView.QUALITY -> {
+                                listOf("Auto", "1080p", "720p", "480p").forEach { q ->
+                                    SelectableChoiceRow(
+                                        label = q,
+                                        selected = selectedQuality == q,
+                                        onClick = {
+                                            selectedQuality = q
+                                            settingsSubView = SettingsSubView.MAIN
+                                        }
+                                    )
+                                }
+                            }
+
+                            SettingsSubView.AUDIO -> {
+                                listOf("Track 1", "Original").forEach { track ->
+                                    SelectableChoiceRow(
+                                        label = track,
+                                        selected = selectedAudio == track,
+                                        onClick = {
+                                            selectedAudio = track
+                                            settingsSubView = SettingsSubView.MAIN
+                                        }
+                                    )
+                                }
+                            }
+
+                            SettingsSubView.CAPTIONS -> {
+                                listOf("Off", "English", "Kurdish").forEach { cap ->
+                                    SelectableChoiceRow(
+                                        label = cap,
+                                        selected = selectedCaptions == cap,
+                                        onClick = {
+                                            selectedCaptions = cap
+                                            settingsSubView = SettingsSubView.MAIN
+                                        }
+                                    )
+                                }
+                            }
+
+                            SettingsSubView.SPEED -> {
+                                listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f).forEach { spd ->
+                                    val label = if (spd == 1.0f) "Normal (1.0x)" else "${spd}x"
+                                    SelectableChoiceRow(
+                                        label = label,
+                                        selected = state.playbackSpeed == spd,
+                                        onClick = {
+                                            viewModel.setPlaybackSpeed(spd)
+                                            settingsSubView = SettingsSubView.MAIN
+                                        }
+                                    )
+                                }
+                            }
+
+                            SettingsSubView.SERVERS -> {
+                                availableSources.forEach { src ->
+                                    SelectableChoiceRow(
+                                        label = src.displayName,
+                                        selected = selectedSource == src,
+                                        onClick = {
+                                            if (isDirectSourceActive && src != PlayerSourceType.DIRECT) {
                                                 viewModel.persistProgress(
                                                     positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
                                                     durationMs = exoPlayer.duration.coerceAtLeast(0L)
                                                 )
-                                                onPlayNextEpisode(nextEp, state.activeServer)
-                                            },
-                                            modifier = Modifier
-                                                .size(36.dp)
-                                                .testTag("player_next_episode_button")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Filled.SkipNext,
-                                                contentDescription = strings.nextEpisode,
-                                                tint = PureWhite,
-                                                modifier = Modifier.size(22.dp)
-                                            )
+                                            }
+                                            selectedSource = src
+                                            settingsSubView = SettingsSubView.MAIN
                                         }
-                                    }
-
-                                    IconButton(
-                                        onClick = {
-                                            settingsDrawerOpen = true
-                                            lastInteractionTick++
-                                        },
-                                        modifier = Modifier
-                                            .size(36.dp)
-                                            .testTag("player_settings_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Settings,
-                                            contentDescription = "Settings",
-                                            tint = PureWhite,
-                                            modifier = Modifier.size(21.dp)
-                                        )
-                                    }
+                                    )
                                 }
                             }
-                        )
-                    }
-                }
-            }
-
-            // Clean side Settings drawer for player mode, speed, aspect, and external player
-            AnimatedVisibility(
-                visible = settingsDrawerOpen,
-                enter = fadeIn(),
-                exit = fadeOut(),
-                modifier = Modifier.fillMaxSize()
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.50f))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) { settingsDrawerOpen = false }
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.CenterEnd)
-                            .fillMaxHeight()
-                            .width(290.dp)
-                            .background(Color(0xFF181818))
-                            .statusBarsPadding()
-                            .navigationBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = 14.dp)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) {}
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Settings",
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = PureWhite
-                            )
-                            IconButton(
-                                onClick = { settingsDrawerOpen = false },
-                                modifier = Modifier.size(36.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Close,
-                                    contentDescription = "Close",
-                                    tint = PureWhite
-                                )
-                            }
-                        }
-
-                        HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
-
-                        SettingsRowItem(
-                            title = "Source / Player",
-                            value = activeMode.label,
-                            onClick = {
-                                val modes = buildList {
-                                    if (hasValidVidSrcUrl) add(ActivePlayerMode.VIDSRC)
-                                    if (hasValidVidSrcOnlineUrl) add(ActivePlayerMode.ONLINE)
-                                    if (hasValidStreamHost) add(ActivePlayerMode.WEB)
-                                    add(ActivePlayerMode.EXO)
-                                }
-                                if (modes.size > 1) {
-                                    val idx = modes.indexOf(activeMode)
-                                    val nextMode = modes[(idx + 1) % modes.size]
-                                    if (nextMode != ActivePlayerMode.EXO) {
-                                        viewModel.persistProgress(
-                                            positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
-                                            durationMs = exoPlayer.duration.coerceAtLeast(0L)
-                                        )
-                                    }
-                                    activeMode = nextMode
-                                }
-                            }
-                        )
-
-                        SettingsRowItem(
-                            title = "Speed",
-                            value = "${state.playbackSpeed}x",
-                            onClick = { viewModel.cyclePlaybackSpeed() }
-                        )
-
-                        SettingsRowItem(
-                            title = "Aspect Ratio",
-                            value = resizeLabel,
-                            onClick = {
-                                resizeMode = when (resizeMode) {
-                                    AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                                    AspectRatioFrameLayout.RESIZE_MODE_FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                                    else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-                                }
-                            }
-                        )
-
-                        if (externalStreamTarget.isNotBlank()) {
-                            SettingsRowItem(
-                                title = "External Player",
-                                value = "Open",
-                                onClick = {
-                                    settingsDrawerOpen = false
-                                    exoPlayer.pause()
-                                    openInExternalPlayer(context, externalStreamTarget, args.title)
-                                }
-                            )
                         }
                     }
                 }
-            }
-
-            if (playbackError != null) {
-                PlayerRuntimeErrorOverlay(
-                    errorDetail = playbackError,
-                    trailer = resolvedStream?.trailer,
-                    archiveEmbedUrl = resolvedStream?.archiveEmbedUrl,
-                    activeServer = state.activeServer,
-                    availableServers = state.availableServers,
-                    onNavigateBack = onNavigateBack,
-                    onRetry = {
-                        pendingSeekMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-                        reloadCounter++
-                    },
-                    onSelectServer = { backup ->
-                        pendingSeekMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-                        viewModel.selectServer(backup)
-                    },
-                    onOpenServerSheet = {}
-                )
             }
         }
     }
 }
 
 @Composable
-private fun SettingsRowItem(
+private fun BottomActionCluster(
+    hasNextEpisode: Boolean,
+    onLock: () -> Unit,
+    onNextEpisode: () -> Unit,
+    onCycleZoom: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(
+            onClick = onLock,
+            modifier = Modifier
+                .size(36.dp)
+                .testTag("player_lock_button")
+        ) {
+            Icon(
+                imageVector = Icons.Filled.LockOpen,
+                contentDescription = "Lock controls",
+                tint = PureWhite,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+
+        if (hasNextEpisode) {
+            IconButton(
+                onClick = onNextEpisode,
+                modifier = Modifier
+                    .size(36.dp)
+                    .testTag("player_next_episode_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.SkipNext,
+                    contentDescription = "Next episode",
+                    tint = PureWhite,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+
+        IconButton(
+            onClick = onCycleZoom,
+            modifier = Modifier
+                .size(36.dp)
+                .testTag("player_zoom_button")
+        ) {
+            Icon(
+                imageVector = Icons.Filled.PictureInPictureAlt,
+                contentDescription = "Aspect / Zoom",
+                tint = PureWhite,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+
+        IconButton(
+            onClick = onOpenSettings,
+            modifier = Modifier
+                .size(36.dp)
+                .testTag("player_settings_button")
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Settings,
+                contentDescription = "Settings",
+                tint = PureWhite,
+                modifier = Modifier.size(21.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsOptionRow(
+    icon: ImageVector,
     title: String,
-    value: String,
+    subtitle: String,
     onClick: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(vertical = 14.dp),
+            .padding(vertical = 12.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                color = PureWhite
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = PureWhite,
+                modifier = Modifier.size(20.dp)
             )
-            Text(
-                text = value,
-                style = MaterialTheme.typography.bodySmall,
-                color = TealAccent
-            )
+            Column {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    color = PureWhite,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
         Icon(
             imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
             contentDescription = null,
-            tint = TextSecondary
+            tint = TextSecondary,
+            modifier = Modifier.size(20.dp)
         )
+    }
+}
+
+@Composable
+private fun SelectableChoiceRow(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 13.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyLarge.copy(
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+            ),
+            color = if (selected) TealAccent else PureWhite
+        )
+        if (selected) {
+            Text(
+                text = "✓",
+                style = MaterialTheme.typography.titleMedium,
+                color = TealAccent
+            )
+        }
     }
 }
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun CleanWebPlayerView(
+private fun SeamlessEmbedSurface(
     url: String,
     isReadyToLoad: Boolean,
-    title: String,
-    subtitle: String,
-    externalUrl: String,
-    onNavigateBack: () -> Unit,
-    onOpenExternal: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val strings = LocalAppStrings.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val allowedHost = remember(url) { Uri.parse(url).host?.lowercase().orEmpty() }
     val latestAllowedHost by rememberUpdatedState(allowedHost)
@@ -1170,7 +1481,6 @@ private fun CleanWebPlayerView(
                             ViewGroup.LayoutParams.MATCH_PARENT
                         )
                         setBackgroundColor(android.graphics.Color.BLACK)
-                        keepScreenOn = true
                         settings.apply {
                             javaScriptEnabled = true
                             domStorageEnabled = true
@@ -1242,92 +1552,6 @@ private fun CleanWebPlayerView(
                     .align(Alignment.Center)
             )
         }
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(Color.Black.copy(alpha = 0.78f), Color.Transparent)
-                    )
-                )
-                .padding(horizontal = 14.dp, vertical = 10.dp)
-                .align(Alignment.TopCenter),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(
-                onClick = onNavigateBack,
-                modifier = Modifier
-                    .size(44.dp)
-                    .testTag("player_web_back_button")
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = strings.back,
-                    tint = PureWhite,
-                    modifier = Modifier.size(25.dp)
-                )
-            }
-
-            Spacer(modifier = Modifier.width(6.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = PureWhite,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (subtitle.isNotBlank()) {
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            IconButton(
-                onClick = {
-                    webViewRef?.let { view ->
-                        pageLoading = true
-                        view.clearCache(true)
-                        view.loadUrl(url)
-                        lastLoadedUrl = url
-                    }
-                },
-                modifier = Modifier
-                    .size(44.dp)
-                    .testTag("player_web_reload_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Refresh,
-                    contentDescription = strings.retry,
-                    tint = PureWhite,
-                    modifier = Modifier.size(21.dp)
-                )
-            }
-
-            if (externalUrl.isNotBlank()) {
-                IconButton(
-                    onClick = onOpenExternal,
-                    modifier = Modifier
-                        .size(44.dp)
-                        .testTag("player_web_external_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.OpenInNew,
-                        contentDescription = "External player",
-                        tint = PureWhite,
-                        modifier = Modifier.size(21.dp)
-                    )
-                }
-            }
-        }
     }
 }
 
@@ -1389,9 +1613,9 @@ private fun PlayerTimelineSection(
                 }
             },
             colors = SliderDefaults.colors(
-                thumbColor = TealAccent,
-                activeTrackColor = TealAccent,
-                inactiveTrackColor = Color.White.copy(alpha = 0.22f)
+                thumbColor = PureWhite,
+                activeTrackColor = PureWhite,
+                inactiveTrackColor = Color.White.copy(alpha = 0.28f)
             ),
             modifier = Modifier
                 .fillMaxWidth()
@@ -1407,7 +1631,7 @@ private fun PlayerTimelineSection(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
-            text = "${formatDuration(displayedTimeMs)} / ${formatDuration(durationMs)}",
+            text = "${formatDuration(displayedTimeMs)} • ${formatDuration(durationMs)}",
             style = MaterialTheme.typography.labelMedium,
             color = SoftWhite
         )
