@@ -1231,18 +1231,22 @@ fun PlayerScreen(
                             }
 
                             SettingsSubView.SPEED -> {
-                                listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f).forEach { spd ->
-                                    val label = if (spd == 1.0f) "Normal (1.0x)" else "${spd}x"
-                                    SelectableChoiceRow(
-                                        label = label,
-                                        selected = state.playbackSpeed == spd,
-                                        onClick = {
-                                            viewModel.setPlaybackSpeed(spd)
-                                            settingsSubView = SettingsSubView.MAIN
-                                        }
-                                    )
-                                }
-                            }
+    listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f).forEach { spd ->
+        val label = if (spd == 1.0f) "Normal (1.0x)" else "${spd}x"
+        SelectableChoiceRow(
+            label = label,
+            selected = state.playbackSpeed == spd,
+            onClick = {
+                var safety = 0
+                while (viewModel.uiState.value.playbackSpeed != spd && safety < 12) {
+                    viewModel.cyclePlaybackSpeed()
+                    safety++
+                }
+                settingsSubView = SettingsSubView.MAIN
+            }
+        )
+    }
+}
 
                             SettingsSubView.SERVERS -> {
                                 availableSources.forEach { src ->
