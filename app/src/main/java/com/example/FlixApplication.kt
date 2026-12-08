@@ -12,17 +12,9 @@ import com.example.network.NetworkModule
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-/**
- * Custom Application enforcing a strict lightweight streaming-first footprint:
- * - Provides the single global Coil [ImageLoader] via Coil 2's [ImageLoaderFactory]
- *   (strict 12 MB disk cap in `cacheDir/image_cache` and 10% max heap RAM cache).
- * - Initializes [NetworkModule] with a strict 3 MB OkHttp disk cache in `cacheDir/http_cache`.
- * - Runs [CacheManager] on startup (`onCreate`), app background (`onStop` when the last
- *   activity stops without a config change), `onTrimMemory`, and `onLowMemory` so total
- *   cache never exceeds 20 MB (auto-prunes oldest files > 16 MB down to <= 12 MB).
- */
 class FlixApplication : Application(), ImageLoaderFactory {
 
     private val cacheScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -32,12 +24,11 @@ class FlixApplication : Application(), ImageLoaderFactory {
         super.onCreate()
         NetworkModule.init(this)
 
-        // Startup cache watchdog (also cleans any legacy oversized directories)
         cacheScope.launch {
+            delay(400L)
             CacheManager.pruneOnStartup(this@FlixApplication)
         }
 
-        // App-level onStop() trigger: fires whenever the entire app transitions to background
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityStarted(activity: Activity) {
                 startedActivityCount++
