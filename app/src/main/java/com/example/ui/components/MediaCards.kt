@@ -32,10 +32,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -60,16 +58,10 @@ import com.example.ui.theme.TextMuted
 
 private val TopYearScrim = Brush.verticalGradient(
     colorStops = arrayOf(
-        0.0f to Color.Black.copy(alpha = 0.54f),
-        0.55f to Color.Black.copy(alpha = 0.20f),
+        0.0f to Color.Black.copy(alpha = 0.58f),
+        0.55f to Color.Black.copy(alpha = 0.22f),
         1.0f to Color.Transparent
     )
-)
-
-private val YearTextShadow = Shadow(
-    color = Color.Black.copy(alpha = 0.90f),
-    offset = Offset(0f, 1.5f),
-    blurRadius = 7f
 )
 
 private val CardOuterShape = RoundedCornerShape(4.dp)
@@ -77,14 +69,6 @@ private val PosterImageShape = RoundedCornerShape(3.dp)
 private val BadgeChipShape = RoundedCornerShape(3.dp)
 private val TileCardShape = RoundedCornerShape(8.dp)
 
-/**
- * Portrait 2:3 poster card optimized for zero vertical jitter and ultra-smooth scrolling:
- * - Uses fast Coil AsyncImage with pre-sized bitmap decode matching target card pixel dimensions
- * - Enforces fixed 2-line title reservation (`minLines = 2, maxLines = 2`) so horizontal scrolling
- *   between 1-line and 2-line titles NEVER causes rows below to jump or shift vertically!
- * - Crisp near-sharp 3.dp corners, top-start translucent circle favorite heart badge,
- *   top-end white release year with shadow, optional episode tag & bottom progress bar.
- */
 @Composable
 fun PosterCard(
     item: MediaItem,
@@ -101,6 +85,7 @@ fun PosterCard(
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
+    val favLabel = LocalAppStrings.current.navFavorites
     val accentColor = MaterialTheme.colorScheme.primary
     val placeholderColor = MaterialTheme.colorScheme.secondaryContainer
 
@@ -114,7 +99,7 @@ fun PosterCard(
                 url = item.posterUrl,
                 widthPx = wPx,
                 heightPx = hPx,
-                crossfadeMs = 150
+                crossfadeMs = 80
             )
         }
     }
@@ -134,7 +119,6 @@ fun PosterCard(
                 .background(placeholderColor),
             contentAlignment = Alignment.Center
         ) {
-            // Static lightweight fallback icon underneath image (avoids SubcomposeAsyncImage overhead)
             Icon(
                 imageVector = if (item.mediaType == MediaType.MOVIE) Icons.Filled.Movie else Icons.Filled.Tv,
                 contentDescription = null,
@@ -173,7 +157,7 @@ fun PosterCard(
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Favorite,
-                        contentDescription = LocalAppStrings.current.navFavorites,
+                        contentDescription = favLabel,
                         tint = accentColor,
                         modifier = Modifier.size(16.dp)
                     )
@@ -185,8 +169,7 @@ fun PosterCard(
                     text = item.releaseYear,
                     style = MaterialTheme.typography.labelLarge.copy(
                         fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        shadow = YearTextShadow
+                        fontWeight = FontWeight.Medium
                     ),
                     color = PureWhite,
                     maxLines = 1,
@@ -284,7 +267,6 @@ fun PosterCard(
 
         Spacer(modifier = Modifier.height(7.dp))
 
-        // Always reserve exactly 2 lines so LazyRow height stays 100% locked during horizontal scroll
         Text(
             text = item.title,
             style = MaterialTheme.typography.bodyMedium.copy(
@@ -304,11 +286,6 @@ fun PosterCard(
     }
 }
 
-/**
- * Circular actor card with fixed 2-line name height (`minLines = 2, maxLines = 2`)
- * and pre-sized AsyncImage so horizontally scrolling the Cast row never shifts
- * "You may also like" below it.
- */
 @Composable
 fun CastCircleCard(
     member: CastMember,
@@ -329,7 +306,7 @@ fun CastCircleCard(
                 url = member.profileUrl,
                 widthPx = px,
                 heightPx = px,
-                crossfadeMs = 150
+                crossfadeMs = 80
             )
         }
     }
@@ -382,9 +359,6 @@ fun CastCircleCard(
     }
 }
 
-/**
- * Vibrant flat colored rounded tile matching the 3-column Search screen genre grid verbatim.
- */
 @Composable
 fun GenreTileCard(
     genre: GenreItem,
