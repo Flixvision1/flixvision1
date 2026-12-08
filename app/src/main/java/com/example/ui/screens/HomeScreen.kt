@@ -1,10 +1,5 @@
 package com.example.ui.screens
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -82,13 +77,30 @@ fun HomeScreen(
 
     val showBlackOverlay = state.feedState is UiState.Loading || state.showRefreshRing
 
-    // Reset scroll position to top cleanly before the black loading overlay fades out
     LaunchedEffect(showBlackOverlay) {
         if (!showBlackOverlay && pendingTopReset) {
             pendingTopReset = false
             if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
                 listState.scrollToItem(0, 0)
             }
+        }
+    }
+
+    val handleHeroWatchNow = remember(state.recentlyWatched, onWatchNowClick) {
+        { heroItem: MediaItem ->
+            val saved = state.recentlyWatched.firstOrNull { it.uniqueKey == heroItem.uniqueKey }
+            val enriched = if (saved != null) {
+                heroItem.copy(
+                    progressFraction = saved.progressFraction,
+                    lastPositionMs = saved.lastPositionMs,
+                    durationMs = saved.durationMs,
+                    lastSeasonNumber = saved.lastSeasonNumber,
+                    lastEpisodeNumber = saved.lastEpisodeNumber
+                )
+            } else {
+                heroItem
+            }
+            onWatchNowClick(enriched)
         }
     }
 
@@ -125,21 +137,6 @@ fun HomeScreen(
                     ) {
                         if (data.heroItems.isNotEmpty()) {
                             item(key = "hero_banner", contentType = "hero") {
-                                val handleHeroWatchNow = remember(state.recentlyWatched, onWatchNowClick) {
-                                    { heroItem: MediaItem ->
-                                        val saved = state.recentlyWatched.firstOrNull { it.uniqueKey == heroItem.uniqueKey }
-                                        val enriched = if (saved != null) {
-                                            heroItem.copy(
-                                                progressFraction = saved.progressFraction,
-                                                lastPositionMs = saved.lastPositionMs,
-                                                durationMs = saved.durationMs,
-                                                lastSeasonNumber = saved.lastSeasonNumber,
-                                                lastEpisodeNumber = saved.lastEpisodeNumber
-                                            )
-                                        } else heroItem
-                                        onWatchNowClick(enriched)
-                                    }
-                                }
                                 HeroBannerCarousel(
                                     items = data.heroItems,
                                     onWatchNow = handleHeroWatchNow,
@@ -211,16 +208,12 @@ fun HomeScreen(
             modifier = Modifier.align(Alignment.TopCenter)
         )
 
-        AnimatedVisibility(
-            visible = showBlackOverlay,
-            enter = fadeIn(animationSpec = tween(durationMillis = 120, easing = FastOutSlowInEasing)),
-            exit = fadeOut(animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing)),
-            modifier = Modifier.fillMaxSize()
-        ) {
+        if (showBlackOverlay) {
             SolidBlackLoadingOverlay(
                 visible = true,
                 ringTestTag = "home_loading_ring",
-                bottomClearance = bottomClearance
+                bottomClearance = bottomClearance,
+                modifier = Modifier.fillMaxSize()
             )
         }
     }
